@@ -102,7 +102,7 @@ func surveyLibs(libs []string, extra ...string) Survey {
 			}
 		}
 		// a download Steam has not finished looks like Legacy too: it counts only at the depot's whole size
-		if st := stagingDir(l); s.Staging == "" && isLegacyBuild(st) {
+		if st := stagingDir(l); s.Staging == "" && isLegacyBuild(st) && depotNote(st).IsZero() {
 			if n, err := treeBytes(st); err == nil && n == legacyBytes {
 				s.Staging = st
 			}

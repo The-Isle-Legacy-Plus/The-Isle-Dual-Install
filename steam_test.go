@@ -31,6 +31,17 @@ func TestSteamPidReusedByAnotherProgram(t *testing.T) {
 	}
 }
 
+// TestOnlySteamsOwnWindowsAreCovered: the program puts its window over Steam's, never over a game or another program.
+func TestOnlySteamsOwnWindowsAreCovered(t *testing.T) {
+	steam := `C:\Program Files (x86)\Steam`
+	for image, want := range map[string]bool{steam + `\Steam.exe`: true, steam + `\bin\cef\cef.win64\steamwebhelper.exe`: true,
+		steam + `\steamapps\common\Portal\portal.exe`: false, `C:\Windows\explorer.exe`: false, "": false} {
+		if got := drawsSteam(image); got != want {
+			t.Errorf("%q: %v, want %v", image, got, want)
+		}
+	}
+}
+
 // TestProcessAliveCantTell: when Windows will not say (access denied, no program name), Steam counts as running; only "no such
 // process" counts as gone.
 func TestProcessAliveCantTell(t *testing.T) {

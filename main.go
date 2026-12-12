@@ -4,7 +4,7 @@
 // Its source is public and this file is where it starts. What it does and never does is written in README.md and enforced by tests
 // (dual_test.go). Short version: it has no network code at all, never asks for a login, moves or copies only the game files Steam put
 // on this PC, writes two files of Steam's (its shortcuts file for the library entry, and the branch line of its record of the game
-// so Steam downloads Evrima), types one line into Steam's own console, and deletes nothing without the player's say.
+// so Steam downloads Evrima), has Steam run one console command, the Legacy download, and deletes nothing without the player's say.
 //
 // Where things are:
 //   - setup.go: the setup's screens and steps, from what is on the PC to "Legacy Is Installed", repair and uninstall
@@ -12,7 +12,7 @@
 //   - install.go, copytree.go: putting Legacy in its own folder (a move or a copy that can resume), its mods, removing the copy
 //   - saveddir.go: Legacy's own settings and saves folder (Saved_Legacy)
 //   - steamshortcut.go, steambranch.go: the two Steam files written (the library entry, the branch line)
-//   - steamlink.go, steamtype_windows.go, steam_windows.go: Steam's pages, typing into its console, whether it runs
+//   - steamlink.go, steam_windows.go: Steam's pages and its download command, whether it runs
 //   - steamlink_windows.go: opening a Steam page (a steam:// link) through Windows
 //   - shortcut_windows.go, disk_windows.go, clipboard_windows.go: the desktop shortcut, free space, the clipboard
 //   - volume_windows.go: which volume (drive) a folder is on, so a move on one drive is a rename, not a copy
@@ -29,7 +29,7 @@ import (
 )
 
 // version is this program's own version.
-const version = "0.1.0"
+const version = "0.1.1"
 
 const helpText = `The Isle Dual Install For Legacy and Evrima
 
@@ -105,7 +105,7 @@ func setup(console bool) int {
 		libs:         steamLibraries,
 		clip:         copyToClipboard,
 		steam:        openSteamPage,
-		paste:        func() bool { return pasteIntoSteam(steamPath()) },
+		depot:        startDepot,
 		steamRunning: steamRunning,
 		steamDirs:    func() []string { return steamConfigDirs(steamPath()) },
 		free:         freeBytes,

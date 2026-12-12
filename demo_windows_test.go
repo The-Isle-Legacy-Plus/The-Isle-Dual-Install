@@ -12,7 +12,17 @@ import (
 // The demo: the program's real windows, played on
 // made-up folders in a temporary folder and a pretend Steam. Nothing on the PC is read or changed: no Steam link is opened, nothing
 // is typed or put on the clipboard, Change picks a pretend folder on a pretend drive D:, and the folders are deleted when the demo
-// closes. Start it with Demo.bat (DUALINSTALL_DEMO=1); a plain `go test` skips it.
+// closes. The test program plays it, and only it, when its own file name ends in "Demo.exe" (README, For developers); a plain
+// `go test` skips it.
+
+func isDemo() bool { return strings.HasSuffix(strings.ToLower(filepath.Base(os.Args[0])), "demo.exe") }
+
+func TestMain(m *testing.M) {
+	if isDemo() {
+		os.Args = []string{os.Args[0], "-test.run=^TestDemo$", "-test.timeout=0"}
+	}
+	os.Exit(m.Run())
+}
 
 // demoUI is the real window, with the made-up folders shown as a player's would be and Change picking the pretend drive D:.
 type demoUI struct {
@@ -34,8 +44,8 @@ func (u *demoUI) PickFolder(string) string { return u.folder }
 func (u *demoUI) Close()                   {}
 
 func TestDemo(t *testing.T) {
-	if os.Getenv("DUALINSTALL_DEMO") == "" {
-		t.Skip("set DUALINSTALL_DEMO=1 (Demo.bat) to try the program's windows on made-up folders")
+	if !isDemo() {
+		t.Skip("build the demo to try the program's windows on made-up folders (README, For developers)")
 	}
 	win := sharedWinUI()
 	defer win.Close()
@@ -149,7 +159,7 @@ func demoWorld(t *testing.T, win ui, start, steam int, pace time.Duration) setup
 		}
 		return nil
 	}
-	d.paste = func() bool { download(stagingDir(l)); return true }
+	d.depot = func() error { download(stagingDir(l)); return nil }
 	d.free = func(dir string) (int64, error) {
 		if inside(drive, dir) {
 			return 512 << 30, nil

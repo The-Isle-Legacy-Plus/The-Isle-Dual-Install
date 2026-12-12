@@ -26,7 +26,8 @@ const roomMargin = 1 << 30
 
 // The waits, counted in polls.
 const (
-	pasteTries = 15 // typing the download line into Steam's console: Steam may still be starting, about a minute
+	startLooks = 45 // Steam gets three minutes to begin the download (it may have to start and sign in first)
+	goneLooks  = 3  // Steam is gone when it is not running this many polls in a row
 	doneLooks  = 3  // the download is done once its folder has the whole size this many polls in a row
 	closeWait  = 8  // Steam gets about half a minute to close by itself before the player is asked to close it
 )
@@ -80,7 +81,7 @@ type setupDeps struct {
 	libs         func() []string // Steam's library folders, to look for the depot download in
 	clip         func(text string) error
 	steam        func(page string) error // opens an allowed Steam page (steamlink.go)
-	paste        func() bool             // presses Ctrl+V and Enter in Steam's main window when it is in front; nil = the player pastes
+	depot        func() error            // has Steam download Legacy (startDepot)
 	steamRunning func() bool             // nil = cannot tell (counts as running, never waited for)
 	steamDirs    func() []string         // the Steam accounts' config folders (for the library entry)
 	free         func(dir string) (int64, error)
@@ -425,7 +426,6 @@ func (d setupDeps) steamOther(s Survey) bool {
 // Steam's console for the player.
 const (
 	steamRestarts = "Steam will be closed and started again along the way."
-	handsOff      = "After you click Start, Steam's console opens and the download command is typed in for you. Don't touch the mouse or keyboard for a few seconds."
 )
 
 // evrimaScreenText is the text of that screen; staging is a finished Legacy download that is already waiting ("" when none).
@@ -435,8 +435,7 @@ func evrimaScreenText(version, staging string) string {
 		return text + "A finished Legacy download is already on this PC:\n  " + staging +
 			"\n\nIt gets its own folder and shows up in your Steam library as The Isle Legacy. " + steamRestarts
 	}
-	return text + "By pressing Start, The Isle Legacy downloads through Steam (about 22 GB), gets its own folder, and shows up in your Steam library as The Isle Legacy. " + steamRestarts + "\n\n" +
-		handsOff
+	return text + "By pressing Start, The Isle Legacy downloads through Steam (about 22 GB), gets its own folder, and shows up in your Steam library as The Isle Legacy. " + steamRestarts
 }
 
 // downloadLeft is what Steam still has to write into its depot download folder stage: a stopped download keeps what it has.
@@ -456,6 +455,17 @@ func copyLeft(src, dest string, whole int64) int64 {
 	return whole
 }
 
+// depotNote is when Steam last wrote its own note on the download into stage. Steam writes it as a download begins and deletes it
+// when the download is complete (zero = no note). The size alone shows neither: a download cut off half-way first fills in files
+// that already have their size.
+func depotNote(stage string) time.Time {
+	fi, err := os.Stat(filepath.Join(filepath.Dir(stage), "state_"+steamAppID+"_"+legacyDepot+".patch"))
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
+}
+
 func (d setupDeps) depotRoute(dest string) bool {
 	s, ok := d.downloadLegacy()
 	return ok && d.fromDownload(s, dest)
@@ -471,33 +481,29 @@ func (d setupDeps) downloadLegacy() (s Survey, ok bool) {
 		d.ask("Not Enough Room", fmt.Sprintf("The Legacy download needs about %d GB more space. This drive has %s free. Free up some space and run this again.", (left+1<<29)>>30, humanSize(free)), "Close")
 		return s, false
 	}
-	// The download starts by itself: the line goes on the clipboard, Steam's console opens, and the line is
-	// pasted into it with Enter. Steam downloads it with the player's own account; this program never asks for it.
-	cmd := fmt.Sprintf("download_depot %s %s %s", steamAppID, legacyDepot, legacyManifest)
-	if err := d.clip(cmd); err != nil {
-		d.ask("Couldn't Copy The Command", sentence(err)+"\n\nType this into Steam's console yourself:\n  "+cmd, "Continue")
+	if d.ui.Progress("Downloading Legacy", startingDownload, 0, 0) {
+		return s, false
 	}
-	if err := d.steam("open/console"); err != nil {
-		d.ask("Couldn't Open Steam", sentence(err)+"\n\nTo open Steam's console yourself: copy and paste "+steamScheme+"open/console into your browser's address bar. Then copy and paste this in and press Enter:\n  "+cmd, "Continue")
-	}
-	typed := false
-	for try := 0; d.paste != nil && !typed && try < pasteTries && d.ctx.Err() == nil; try++ {
-		if d.ui.Progress("Downloading Legacy", "Typing the download command into Steam. Hands off the mouse and keyboard for a moment...", 0, 0) {
-			return s, false
+	var first int64    // the size, and
+	var note time.Time // Steam's note, before Steam was told
+	line, looks := "", 0
+	seen, gone := false, 0 // Steam ran since it was told; looks in a row without it
+	begin := func() {
+		first, _ = treeBytes(stage)
+		note, looks, seen, gone = depotNote(stage), 0, false, 0
+		// Steam downloads it with the player's own account; this program never asks for it.
+		if err := d.depot(); err != nil {
+			d.sayf("Steam did not take the download: %v", err)
+			looks = startLooks
 		}
-		d.sleep()
-		typed = d.paste()
 	}
-	line := "Steam is downloading Legacy (about 22 GB). Keep this window open until it's done.\n\nBar not moving after a minute? Click Steam's console, press Ctrl+V, then Enter."
-	if !typed {
-		line = "Click Steam's console, press Ctrl+V, then Enter. The command is:  " + cmd
-	}
+	begin()
 	// Steam may still write a file at the whole size, so the size has to hold still; one that holds above it has files Legacy has not
 	var size, last int64 = 0, -1
 	for whole := 0; d.ctx.Err() == nil; last = size {
 		size, _ = treeBytes(stage)
 		switch {
-		case size < legacyBytes:
+		case size < legacyBytes || !depotNote(stage).IsZero():
 			whole = 0
 		case size != last:
 			whole = 1
@@ -507,7 +513,22 @@ func (d setupDeps) downloadLegacy() (s Survey, ok bool) {
 		if whole >= doneLooks {
 			break
 		}
-		if d.ui.Progress("Downloading Legacy", line, size, legacyBytes) {
+		if d.steamRunning != nil && d.steamRunning() {
+			seen, gone = true, 0
+		} else if gone++; seen && gone >= goneLooks {
+			begin() // Steam was closed or crashed, and the download stopped with it: told again, it goes on from there
+		}
+		total := legacyBytes
+		switch {
+		case size != first || !depotNote(stage).Equal(note):
+			line = "Steam is downloading Legacy (about 22 GB). Keep this window open until it's done."
+		case looks < startLooks:
+			line, total = startingDownload, 0
+		case looks == startLooks:
+			line = d.pasteByHand()
+		}
+		looks++
+		if d.ui.Progress("Downloading Legacy", line, size, total) {
 			return s, false
 		}
 		d.sleep()
@@ -522,6 +543,20 @@ func (d setupDeps) downloadLegacy() (s Survey, ok bool) {
 		return s, false
 	}
 	return s, true
+}
+
+const startingDownload = "Starting the download in Steam. This can take a minute..."
+
+// pasteByHand is for a Steam that did not begin the download: the command goes on the clipboard, Steam's console opens, and the
+// player pastes it there. It returns what the window says meanwhile.
+func (d setupDeps) pasteByHand() string {
+	if err := d.clip(depotCommand); err != nil {
+		d.ask("Couldn't Copy The Command", sentence(err)+"\n\nType this into Steam's console yourself:\n  "+depotCommand, "Continue")
+	}
+	if err := d.steam("open/console"); err != nil {
+		d.ask("Couldn't Open Steam", sentence(err)+"\n\nTo open Steam's console yourself: copy and paste "+steamScheme+"open/console into your browser's address bar. Then copy and paste this in and press Enter:\n  "+depotCommand, "Continue")
+	}
+	return "The download hasn't started yet. Click Steam's console, press Ctrl+V, then Enter. The command is:  " + depotCommand
 }
 
 func (d setupDeps) firstLib() string {
@@ -758,7 +793,7 @@ func (d setupDeps) fixSettings() string {
 func (d setupDeps) downloadAgain(root string) string {
 	s := d.survey()
 	text := "This downloads a fresh Legacy through Steam (about 22 GB) and replaces the game files in:\n  " + root +
-		"\nYour mods, settings and saves are kept. Close Legacy first.\n\n" + handsOff
+		"\nYour mods, settings and saves are kept. Close Legacy first."
 	if s.Staging != "" {
 		text = "A finished Legacy download is already on this PC:\n  " + s.Staging + "\n\nStart replaces the game files in\n  " + root +
 			"\nwith it. Your mods, settings and saves are kept. Close Legacy first."

@@ -23,7 +23,7 @@ nothing and keeps you on that screen. A place on another drive takes a copy (eve
 | Steam has now | What happens on Start |
 |---|---|
 | Legacy | Steam's Legacy folder moves into its own folder: one rename, instant, nothing copied, so the old copy is gone at once. **Move Legacy Mods Over Too!** (ticked by default) takes your Legacy mods (`~mods`) along; untick it to delete them. Evrima mods in that folder (left from when Steam was on Evrima) are not for Legacy: they stay in Steam's folder for Evrima, whatever the box says. Then you close Steam when asked, the program sets Steam to Evrima and starts it, and Steam downloads Evrima by itself. If Steam is left open, or does not take that, you pick it: Library > right-click The Isle > Properties > Betas > `evrima`. |
-| Evrima | Steam's own console opens and the program types one line into it for you (`download_depot 376210 376212 923669276770277096`); Steam downloads Legacy next to Evrima with your account, and the program moves it into place. Evrima and its folder are not changed and not downloaded again. |
+| Evrima | The program gives your Steam one command (`steam.exe +download_depot 376210 376212 923669276770277096`, the same as typing it into Steam's console); Steam downloads Legacy next to Evrima with your account, and the program moves it into place. If no download has begun after three minutes, the command is put on your clipboard and Steam's console opens, so you can paste it yourself. If Steam closes or crashes during the download, the program starts it again and the download goes on. Evrima and its folder are not changed and not downloaded again. |
 | Nothing | It opens Steam's install page for The Isle (Steam installs Legacy first), then goes on as in the first row. |
 
 Run it again any time. **Repair The Isle Legacy** puts back what is missing (the file Legacy needs to find Steam, the Steam library entry
@@ -47,8 +47,7 @@ The Isle.
 
   The old shortcuts file and the old record are kept next to the new ones as backups. The program keeps one note of its own:
   `%LOCALAPPDATA%\TheIsle\LegacyFolder.txt`, where Legacy is, so a later run finds it.
-- **Types one thing, in one place**: the Legacy download line, into Steam's own console, and only while Steam's main window is in
-  front (never into a sign-in window or another program).
+- **Never types or clicks for you.** The only command it gives Steam is the Legacy download above.
 - **Never starts Evrima, and does nothing with any anti-cheat.**
 - **Never deletes anything without your say**: the Legacy copy only after a yes that names it and its size, your Legacy mods only when
   you untick Move Legacy Mods Over Too!, and the old Legacy folder of a move to another drive or of Reinstall Legacy only once
@@ -66,7 +65,8 @@ it yourself from this source (below): the same source and Go version give the sa
 ```
 powershell -File build.ps1                  reproducible build into dist\ (needs the Go version in go.mod)
 go vet ./... ; go test ./...                the tests use made-up folders only; nothing reaches your Steam or game
-go test -c -o dist/dualinstall.test.exe .   then Demo.bat: the real windows on made-up folders and a pretend Steam
+go test -c -ldflags -H=windowsgui -o "dist/The Isle Dual Install Demo.exe" .
+                                            the demo: the real windows on made-up folders and a pretend Steam
 "The Isle Dual Install.exe" --survey        print what it finds (read only)
 "The Isle Dual Install.exe" --console       the setup as questions in a terminal
 ```

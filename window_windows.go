@@ -66,6 +66,7 @@ var (
 )
 
 const (
+	wmSetFocus      = 0x0007
 	wmClose         = 0x0010
 	wmKeyDown       = 0x0100
 	vkReturn        = 0x0D
@@ -103,10 +104,14 @@ const (
 	swHide = 0
 	swShow = 5
 
+	swpNoSize     = 0x0001
+	swpNoMove     = 0x0002
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
 	swpShowWindow = 0x0040
-	hwndTop       = 0 // HWND_TOP: in front of our own windows, not above everything (Steam's windows must be able to come over)
+	hwndTop       = 0           // HWND_TOP: in front of our own windows, not above everything (Steam's windows must be able to come over)
+	hwndTopmost   = ^uintptr(0) // HWND_TOPMOST, then HWND_NOTOPMOST: once above every window, without staying there
+	hwndNoTopmost = ^uintptr(1)
 
 	dtWordBreak = 0x0010
 	dtCalcRect  = 0x0400
@@ -310,6 +315,9 @@ func wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		return 0
 	case wmProgressNudge:
 		u.nudge()
+		return 0
+	case wmSetFocus: // the player came back from another window: Windows gives the window the keyboard, not the button that had it
+		u.focusButton()
 		return 0
 	case wmHide:
 		pKillTimer.Call(hwnd, progressTick)
@@ -550,11 +558,22 @@ func (u *winUI) apply() {
 	pSetWindowPos.Call(u.hwnd, hwndTop, uintptr(left), uintptr(top), uintptr(ow), uintptr(oh), swpShowWindow)
 	pInvalidateRect.Call(u.hwnd, 0, 1) // the band and the bar are painted, not controls
 	pShowWindow.Call(u.hwnd, swShow)
+	if steamInFront() { // Steam comes to the front when it is given the download, and Windows lets nobody else push in front of it
+		pSetWindowPos.Call(u.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		pSetWindowPos.Call(u.hwnd, hwndNoTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	}
 	pSetForegroundWin.Call(u.hwnd)
-	if i := focusIndex(v); i >= 0 && i < len(u.btnW) {
+	pSetFocus.Call(u.hwnd)
+	u.focusButton()
+}
+
+// focusButton gives the keyboard to the view's safe button; on a progress view it stays with the window.
+func (u *winUI) focusButton() {
+	u.mu.Lock()
+	i := focusIndex(u.v)
+	u.mu.Unlock()
+	if i >= 0 && i < len(u.btnW) {
 		pSetFocus.Call(u.btnW[i])
-	} else {
-		pSetFocus.Call(u.hwnd)
 	}
 }
 

@@ -126,13 +126,6 @@ func TestSteamCountsAsRunningUntilItsProcessIsGone(t *testing.T) {
 	}
 }
 
-// A keyInput of the wrong size makes Windows refuse every key press, without an error anyone sees.
-func TestKeyInputIsWindowsInputSize(t *testing.T) {
-	if n := unsafe.Sizeof(keyInput{}); n != 40 {
-		t.Fatalf("keyInput is %d bytes; Windows' INPUT is 40", n)
-	}
-}
-
 // shotUI runs a scripted setup, as the unit tests do, and shows each screen it reaches in the real window to take its picture: the
 // pictures are the program's own screens, not text copied into a test. The made-up folders are shown under the names a real PC has,
 // and a screen that was already photographed is not shown again.
@@ -355,7 +348,7 @@ func TestWindowScreens(t *testing.T) {
 	legacyBytes, _ = treeBytes(sample)
 	d = deps(l, true, true, pick(start))
 	evrimaLib := l
-	d.paste = func() bool { legacyTree(t, stagingDir(evrimaLib)); return true }
+	d.depot = func() error { legacyTree(t, stagingDir(evrimaLib)); return nil }
 	asked = 0
 	d.steamRunning = func() bool { asked++; return asked < 3 }
 	Setup(d)
@@ -382,15 +375,15 @@ func TestWindowScreens(t *testing.T) {
 
 	l, _ = lib(t, "public", false)
 	writeFiles(t, copyOf(l), map[string]string{"photo.jpg": "x"})
-	Setup(deps(l, false, false, pick(start)))
+	Setup(deps(l, false, false, script(map[string][]int{"Legacy and Evrima Side by Side": {0}})))
 
 	l, _ = lib(t, "evrima", true)
 	legacyBytes = 1000
 	d = deps(l, false, false, pick(start))
 	halfLib := l
-	d.paste = func() bool {
+	d.depot = func() error {
 		writeFiles(t, stagingDir(halfLib), map[string]string{"half.bin": strings.Repeat("x", 1000)})
-		return true
+		return nil
 	}
 	Setup(d)
 
@@ -398,6 +391,7 @@ func TestWindowScreens(t *testing.T) {
 	d = deps(l, false, false, pick(start), "Downloading Legacy")
 	d.clip = func(string) error { return errors.New("the clipboard is in use by another program") }
 	d.steam = func(string) error { return errors.New("Steam did not answer") }
+	d.depot = func() error { return errors.New("Steam did not answer") }
 	Setup(d)
 
 	// Repair Legacy: the quick fix, then Fix settings both ways
@@ -429,7 +423,7 @@ func TestWindowScreens(t *testing.T) {
 	legacyTree(t, copyOf(l))
 	d = deps(l, false, true, script(map[string][]int{"Legacy Is Installed": {0}, "Repair The Isle Legacy": {1}, "Reinstall Legacy": {0}}))
 	againLib := l
-	d.paste = func() bool { fresh(stagingDir(againLib)); return true }
+	d.depot = func() error { fresh(stagingDir(againLib)); return nil }
 	Setup(d)
 
 	l, _ = lib(t, "evrima", true)
@@ -494,30 +488,6 @@ func TestFolderPickerOpens(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the folder picker did not close")
 	}
-}
-
-// TestRealSteamConsoleTyping is the proof that the program's own typing reaches Steam:
-// with DUALINSTALL_REAL_STEAM_TYPING=<line> it does what depotRoute does with that line on the real Steam of this machine.
-// Never part of a normal test run: it opens Steam's console and presses keys.
-func TestRealSteamConsoleTyping(t *testing.T) {
-	line := os.Getenv("DUALINSTALL_REAL_STEAM_TYPING")
-	if line == "" {
-		t.Skip("set DUALINSTALL_REAL_STEAM_TYPING=<line> to type into the real Steam")
-	}
-	if err := copyToClipboard(line); err != nil {
-		t.Fatal(err)
-	}
-	if err := openSteamPage("open/console"); err != nil {
-		t.Fatal(err)
-	}
-	for try := 1; try <= 15; try++ {
-		time.Sleep(4 * time.Second)
-		if pasteIntoSteam(steamPath()) {
-			t.Logf("typed on try %d", try)
-			return
-		}
-	}
-	t.Fatal("never typed: Steam's window did not come to the front")
 }
 
 // A Cancel holds for the whole wait, through title changes and a wheel turning into a bar; a wait after a question starts

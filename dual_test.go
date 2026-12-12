@@ -492,7 +492,7 @@ func pick(byTitle map[string]int, ready ...int) func(choice) int {
 func setupFor(t *testing.T, l string, u *fakeUI, steamRunning bool, cfg, desk, base string) setupDeps {
 	return setupDeps{
 		ui: u, survey: func(extra ...string) Survey { return surveyLibs([]string{l}, extra...) }, libs: func() []string { return []string{l} },
-		clip: func(string) error { return nil }, steam: func(string) error { return nil },
+		clip: func(string) error { return nil }, steam: func(string) error { return nil }, depot: func() error { return nil },
 		steamRunning: func() bool { return steamRunning }, steamDirs: func() []string { return []string{cfg} },
 		free: func(string) (int64, error) { return 1 << 40, nil }, desktop: func() string { return desk },
 		shortcut: func(lnk, target, args, workDir, icon, desc string) error {
@@ -670,9 +670,9 @@ func TestSetSteamToEvrimaChangesOnlyTheBranchLine(t *testing.T) {
 	}
 }
 
-// TestEvrimaPCDownloadsLegacyThroughTheConsoleByItself: the download line goes on the clipboard, the console opens and the line is
-// pasted for the player; the finished download becomes the Legacy folder and Evrima is not touched.
-func TestEvrimaPCDownloadsLegacyThroughTheConsoleByItself(t *testing.T) {
+// TestEvrimaPCDownloadsLegacyThroughSteam: Steam is given the download command once, and no page of Steam's and no clipboard is
+// touched; the finished download becomes the Legacy folder and Evrima is not touched.
+func TestEvrimaPCDownloadsLegacyThroughSteam(t *testing.T) {
 	l, root := lib(t, "evrima", true)
 	sample := t.TempDir()
 	legacyTree(t, sample)
@@ -680,27 +680,158 @@ func TestEvrimaPCDownloadsLegacyThroughTheConsoleByItself(t *testing.T) {
 	legacyBytes, _ = treeBytes(sample)
 	u := &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
 	d := setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "")
-	var line string
-	var opened []string
-	pasted := 0
-	d.clip = func(s string) error { line = s; return nil }
-	d.steam = func(page string) error { opened = append(opened, page); return nil }
-	d.paste = func() bool { // Steam takes the line and downloads the depot
-		pasted++
+	asked := 0
+	d.clip = func(s string) error { t.Errorf("the clipboard got %q", s); return nil }
+	d.steam = func(page string) error { t.Errorf("Steam's page %s was opened", page); return nil }
+	d.depot = func() error { // Steam takes the command and downloads the depot
+		asked++
 		legacyTree(t, stagingDir(l))
-		return true
+		return nil
 	}
 	if !Setup(d) {
 		t.Fatal(u.titles())
 	}
-	if line != "download_depot 376210 376212 "+legacyManifest || len(opened) != 1 || opened[0] != "open/console" || pasted != 1 {
-		t.Fatalf("line %q, opened %v, pasted %d times", line, opened, pasted)
+	if asked != 1 {
+		t.Fatalf("Steam was asked %d times", asked)
 	}
 	if !isLegacyBuild(filepath.Join(l, "steamapps", "common", copyName)) {
 		t.Fatal("no Legacy folder from the download")
 	}
 	if m, _ := readManifest(root); antiCheat(root) == "" || m.Branch != "evrima" || strings.Contains(u.titles(), "Download Legacy next to Evrima") {
 		t.Fatalf("Evrima was touched, or a second question was asked: %s", u.titles())
+	}
+}
+
+// TestDownloadThatDoesNotBeginIsPastedByHand: Steam did not take the command (an error) or took it and began nothing: the command
+// goes on the clipboard, Steam's console opens, once, and the window says what to do until the download begins.
+func TestDownloadThatDoesNotBeginIsPastedByHand(t *testing.T) {
+	for _, refused := range []bool{true, false} {
+		l, _ := lib(t, "evrima", true)
+		sample := t.TempDir()
+		legacyTree(t, sample)
+		defer func(b int64) { legacyBytes = b }(legacyBytes)
+		legacyBytes, _ = treeBytes(sample)
+		fu := &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
+		d := setupFor(t, l, fu, false, steamCfg(t, "1"), t.TempDir(), "")
+		var line string
+		var opened []string
+		d.clip = func(s string) error { line = s; return nil }
+		d.steam = func(page string) error { opened = append(opened, page); return nil }
+		d.depot = func() error {
+			if refused {
+				return errors.New("no Steam")
+			}
+			return nil
+		}
+		d.ui = hookUI{fu, func(title string) {
+			if title == "Downloading Legacy" && line != "" && fu.waits[title] == startLooks+8 { // the player pasted it
+				legacyTree(t, stagingDir(l))
+			}
+		}}
+		if !Setup(d) {
+			t.Fatalf("refused %v: %s", refused, fu.titles())
+		}
+		if line != "download_depot 376210 376212 923669276770277096" || len(opened) != 1 || opened[0] != "open/console" {
+			t.Fatalf("refused %v: clipboard %q, opened %v", refused, line, opened)
+		}
+	}
+}
+
+// TestCutOffDownloadCountsAsBegun: Steam picks up a download that was cut off; for a while only its own note beside the folder
+// changes, and the player must not be told to start it by hand. At the end the files have their whole size before Steam is done
+// with them: the download counts as finished once Steam deletes the note.
+func TestCutOffDownloadCountsAsBegun(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	sample := t.TempDir()
+	legacyTree(t, sample)
+	defer func(b int64) { legacyBytes = b }(legacyBytes)
+	legacyBytes, _ = treeBytes(sample)
+	stage := stagingDir(l)
+	note := filepath.Join(filepath.Dir(stage), "state_376210_376212.patch")
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, note, []byte("old"))
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(note, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fu := &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
+	d := setupFor(t, l, fu, false, steamCfg(t, "1"), t.TempDir(), "")
+	d.clip = func(s string) error { t.Errorf("the clipboard got %q", s); return nil }
+	d.steam = func(page string) error { t.Errorf("Steam's page %s was opened", page); return nil }
+	d.depot = func() error { writeFile(t, note, []byte("new")); return nil }
+	complete := false
+	d.ui = hookUI{fu, func(title string) {
+		if title == "Downloading Legacy" && fu.waits[title] == startLooks+8 {
+			legacyTree(t, stage) // every file has its size, but Steam is still writing
+		}
+		if title == "Downloading Legacy" && fu.waits[title] == startLooks+20 {
+			os.Remove(note) // Steam: "Depot download complete"
+			complete = true
+		}
+		if title == "Copying Legacy" && !complete {
+			t.Error("the folder was taken while Steam was still writing in it")
+		}
+	}}
+	if !Setup(d) || !complete {
+		t.Fatal(fu.titles())
+	}
+}
+
+// TestSteamCrashesWhileDownloading: Steam goes away half-way; the program has it go on, once, and does
+// not send the player to Steam's console.
+func TestSteamCrashesWhileDownloading(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	sample := t.TempDir()
+	legacyTree(t, sample)
+	defer func(b int64) { legacyBytes = b }(legacyBytes)
+	legacyBytes, _ = treeBytes(sample)
+	stage := stagingDir(l)
+	fu := &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
+	d := setupFor(t, l, fu, false, steamCfg(t, "1"), t.TempDir(), "")
+	up, told := false, 0
+	d.clip = func(s string) error { t.Errorf("the clipboard got %q", s); return nil }
+	d.steamRunning = func() bool { return up }
+	d.depot = func() error {
+		if up = true; told == 0 {
+			writeFiles(t, stage, map[string]string{"half": "x"})
+		} else {
+			os.Remove(filepath.Join(stage, "half"))
+			legacyTree(t, stage)
+		}
+		told++
+		return nil
+	}
+	d.ui = hookUI{fu, func(title string) {
+		if title == "Downloading Legacy" && fu.waits[title] == 5 {
+			up = false
+		}
+	}}
+	if !Setup(d) {
+		t.Fatal(fu.titles())
+	}
+	if told != 2 {
+		t.Fatalf("Steam was told %d times", told)
+	}
+}
+
+// TestSizeOfAFileStillBeingWritten: Steam holds the game's one big file open for the whole download; its size must be the size now, not
+// the old one a folder listing keeps until the file is closed (the bar stood still).
+func TestSizeOfAFileStillBeingWritten(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "big.pak"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for want := int64(1 << 20); want <= 3<<20; want += 1 << 20 {
+		if _, err := f.Write(make([]byte, 1<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := treeBytes(dir); err != nil || n != want {
+			t.Fatalf("%d bytes (%v), want %d", n, err, want)
+		}
 	}
 }
 
@@ -794,7 +925,7 @@ func TestRepairPutsBackWhatIsMissing(t *testing.T) {
 	}
 }
 
-// TestDownloadAgainFromTheRepairScreen: Repair Legacy > Download Legacy again > Start types the download line for the player, and
+// TestDownloadAgainFromTheRepairScreen: Repair Legacy > Download Legacy again > Start has Steam download it, and
 // the finished download takes the place of the broken game files, mods kept; Steam's Evrima is not touched.
 func TestDownloadAgainFromTheRepairScreen(t *testing.T) {
 	l, steamRoot := lib(t, "evrima", true)
@@ -824,17 +955,15 @@ func TestDownloadAgainFromTheRepairScreen(t *testing.T) {
 		return len(c.Options) - 1
 	}
 	d := setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "")
-	var line string
-	d.clip = func(s string) error { line = s; return nil }
-	d.paste = func() bool { fresh(stagingDir(l)); return true }
+	d.depot = func() error { fresh(stagingDir(l)); return nil }
 	d.repair(copyRoot)
 	b, _ := os.ReadFile(pak)
 	mod, _ := os.ReadFile(filepath.Join(copyRoot, filepath.FromSlash(modsRel+"/Quick_Connect_P.pak")))
 	if r := asked(u, "Repair The Isle Legacy"); !strings.Contains(r.Text, "replaced with a fresh copy") || len(b) != 3000 || string(mod) != "a player's mod" {
 		t.Fatalf("pak %d bytes, mod %q, screen:\n%s", len(b), mod, r.Text)
 	}
-	if line != "download_depot 376210 376212 "+legacyManifest || antiCheat(steamRoot) == "" {
-		t.Fatalf("line %q, or Steam's Evrima was touched", line)
+	if antiCheat(steamRoot) == "" {
+		t.Fatal("Steam's Evrima was touched")
 	}
 }
 

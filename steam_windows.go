@@ -77,7 +77,15 @@ func steamRegPid() uint32 {
 	return pid
 }
 
-var pGetExitCodeProcess = kernel32.NewProc("GetExitCodeProcess")
+var (
+	pOpenProcess        = kernel32.NewProc("OpenProcess")
+	pQueryImageName     = kernel32.NewProc("QueryFullProcessImageNameW")
+	pCloseHandle        = kernel32.NewProc("CloseHandle")
+	pGetExitCodeProcess = kernel32.NewProc("GetExitCodeProcess")
+
+	pGetForegroundWindow = user32.NewProc("GetForegroundWindow")
+	pGetWindowThreadPID  = user32.NewProc("GetWindowThreadProcessId")
+)
 
 // procInfo is what Windows tells of a process: whether it may be alive, and its program ("" when Windows does not say).
 type procInfo struct {
@@ -118,4 +126,18 @@ func isSteamProcess(p procInfo) bool {
 		return p.alive
 	}
 	return strings.EqualFold(filepath.Base(p.image), "steam.exe")
+}
+
+// steamInFront says whether the window in front is one of Steam's.
+func steamInFront() bool {
+	hwnd, _, _ := pGetForegroundWindow.Call()
+	var pid uint32
+	pGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	return pid != 0 && drawsSteam(processAlive(pid).image)
+}
+
+// drawsSteam: Steam's windows belong to steam.exe or to steamwebhelper.exe; a game in Steam's folder is neither.
+func drawsSteam(image string) bool {
+	name := strings.ToLower(filepath.Base(image))
+	return name == "steam.exe" || name == "steamwebhelper.exe"
 }

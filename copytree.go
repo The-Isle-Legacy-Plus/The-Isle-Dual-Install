@@ -64,7 +64,7 @@ func listTree(src string) (files []treeFile, dirs []string, total int64, err err
 			dirs = append(dirs, rel)
 			return nil
 		}
-		info, ierr := d.Info()
+		info, ierr := os.Lstat(p) // not d.Info(): the folder's listing keeps the old size of a file another program is still writing
 		if ierr != nil {
 			return ierr
 		}

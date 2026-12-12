@@ -145,10 +145,10 @@ func TestDownloadDoneNotEarly(t *testing.T) {
 	d.ui = u
 	d.libs = func() []string { return []string{l, other} }
 	d.survey = func(extra ...string) Survey { return surveyLibs([]string{l, other}, extra...) }
-	d.paste = func() bool { // the half download: no pak yet
+	d.depot = func() error { // the half download: no pak yet
 		legacyTree(t, stagingDir(l))
 		os.Remove(pak)
-		return true
+		return nil
 	}
 	if !Setup(d) || strings.Contains(fu.titles(), "Download Not Finished") || fu.waits["Downloading Legacy"] < 12 {
 		t.Fatalf("the wait ended early: %s (%v)", fu.titles(), fu.waits)
