@@ -396,11 +396,31 @@ func checkRemovable(s Survey, root, self string) error {
 		return fmt.Errorf("%s is not the Legacy build; nothing was deleted", root)
 	case self != "" && inside(root, self):
 		return fmt.Errorf("this program is running from inside %s; start it from another folder to delete that one", root)
+	case filepath.Dir(root) == root:
+		return fmt.Errorf("%s is a whole drive; this program never deletes it", root)
+	}
+	if names := otherFolders(root); len(names) > 0 {
+		return fmt.Errorf("%s has other folders in it too (%s), so this program doesn't delete it", root, strings.Join(names, ", "))
 	}
 	if _, managed := readManifest(root); managed {
 		return fmt.Errorf("Steam has an install record for %s; nothing was deleted", root)
 	}
 	return nil
+}
+
+// otherFolders names the folders beside the game's own two in root. A folder the player picked may hold more than Legacy (a games
+// folder the game was unpacked into), and that must not go with it. The folder this program makes, by its name, holds only Legacy.
+func otherFolders(root string) (names []string) {
+	if strings.EqualFold(filepath.Base(root), copyName) {
+		return nil
+	}
+	ents, _ := os.ReadDir(root)
+	for _, e := range ents {
+		if e.IsDir() && !strings.EqualFold(e.Name(), "Engine") && !strings.EqualFold(e.Name(), "TheIsle") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
 }
 
 // ReplaceCopy swaps the fresh Legacy download the survey found (Steam's depot download folder) in for the separate Legacy copy in

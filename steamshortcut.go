@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -345,6 +346,21 @@ func AddSteamShortcut(cfgDir, exe string) (ShortcutResult, error) {
 	}
 	res.Added, res.Existing, res.Fixed = !found, found, fixed
 	return res, nil
+}
+
+// inSteamLibrary says whether the account's library has an entry for exe. A list that cannot be read counts as having it: nothing is
+// offered then, and Repair says what is wrong.
+func inSteamLibrary(cfgDir, exe string) bool {
+	b, err := os.ReadFile(filepath.Join(cfgDir, shortcutsFile))
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	root, err := parseVDF(b)
+	if err != nil {
+		return true
+	}
+	_, list := shortcutList(root)
+	return slices.ContainsFunc(list, func(e vdfKV) bool { return strings.EqualFold(entryExe(e), filepath.Clean(exe)) })
 }
 
 // withSavedFlag puts the launch option in front of the player's own options. With %command% in them, what comes before it starts

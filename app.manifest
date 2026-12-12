@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Dinocalls.IsleDualInstall" version="0.1.1.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="Dinocalls.IsleDualInstall" version="0.1.2.0" processorArchitecture="amd64"/>
   <description>The Isle Dual Install For Legacy and Evrima</description>
   <!-- asInvoker: the program runs with the rights of the player who starts it and never asks for administrator rights. -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">

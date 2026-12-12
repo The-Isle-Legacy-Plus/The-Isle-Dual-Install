@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -66,11 +67,12 @@ func (c choice) plain() string {
 type ui interface {
 	// Choose shows a question with buttons and returns the index of the one clicked.
 	Choose(c choice) int
-	// Progress shows a title, a line and a bar (total 0 = no bar, just "working") with a Cancel button, and returns true
+	// Progress shows a title and a line with a Cancel button (the window turns a wheel; the terminal counts done of total, total
+	// 0 = just "working"), and returns true
 	// once the player has cancelled. It is called often; a window shows itself on the first call.
 	Progress(title, line string, done, total int64) (cancelled bool)
-	// PickFolder lets the player pick a folder, starting at start, and returns it ("" = no pick).
-	PickFolder(start string) string
+	// PickFolder lets the player pick a folder under the given title, starting at start, and returns it ("" = no pick).
+	PickFolder(title, start string) string
 	// Close hides the front end.
 	Close()
 }
@@ -149,7 +151,7 @@ func Setup(d setupDeps) bool {
 		s := d.survey()
 		switch {
 		case len(s.Copies) > 0:
-			return d.ready(s.Copies[0], readyNote{})
+			return d.found(s.Copies[0])
 		case s.Steam == nil:
 			if !d.installFromSteam() {
 				return false
@@ -166,6 +168,53 @@ func Setup(d setupDeps) bool {
 		}
 	}
 	return false
+}
+
+// found is a Legacy in a folder of its own that is already on this PC. One that is not in the Steam library yet is put there first: at
+// once while Steam is closed, after a yes while it is open, because it is closed and started again for that.
+func (d setupDeps) found(root string) bool {
+	if d.steamDirs == nil {
+		return d.ready(root, readyNote{})
+	}
+	dirs := d.steamDirs()
+	if len(dirs) == 0 || inSteamLibrary(dirs[0], gameExe(root)) {
+		return d.ready(root, readyNote{})
+	}
+	if d.steamRunning == nil || d.steamRunning() {
+		if d.ask("Add The Isle Legacy to Steam", "Legacy is in "+root+"\n\nIt isn't in your Steam library yet. Press Add to put it there as The Isle Legacy. "+
+			steamRestarts, "Add", "Not Now") != 0 {
+			return d.ready(root, readyNote{entry: "The Isle Legacy isn't in your Steam library yet. Repair The Isle Legacy adds it."})
+		}
+	}
+	return d.listAndReady(root, readyNote{})
+}
+
+// listAndReady puts the Legacy in root into the Steam library, then shows the ready screen.
+func (d setupDeps) listAndReady(root string, n readyNote) bool {
+	var closed bool
+	if n.entry, n.listed, closed = d.addToSteamLibrary(root); closed {
+		d.startSteam()
+	}
+	return d.ready(root, n)
+}
+
+// legacyIn is the Legacy game in the folder the player picked, or in the one above it (the game's own TheIsle folder was picked).
+// Steam's folders are never it: not the game Steam keeps, and not a download Steam may still be writing.
+func (d setupDeps) legacyIn(picked string) (string, error) {
+	for _, r := range []string{picked, filepath.Dir(picked)} {
+		_, managed := readManifest(r)
+		switch {
+		case managed:
+			return "", errors.New("it's Steam's own The Isle folder")
+		case slices.ContainsFunc(d.libs(), func(l string) bool { return sameFolder(r, stagingDir(l)) }):
+			return "", errors.New("it's Steam's download folder. Press Start, and that download is used")
+		case isLegacyBuild(r) && !fileExists(filepath.Join(r, copyMarker)):
+			return filepath.Clean(r), nil
+		case checkGameRoot(r) == nil && antiCheat(r) != "":
+			return "", errors.New("it has Evrima in it, not Legacy")
+		}
+	}
+	return "", errors.New("there's no Legacy in it. Pick the folder that has TheIsle.exe in it")
 }
 
 func (d setupDeps) installFromSteam() bool {
@@ -220,8 +269,14 @@ func (d setupDeps) room(needs []need) (text string, fits bool) {
 // room, or with a folder that can't be used, comes back to the screen, which says what to do about it. src is the folder the
 // game comes from, dest the place offered first, and needs the room the install takes for a given place. It returns the folder
 // Legacy goes to ("" = cancelled).
-func (d setupDeps) installScreen(c choice, src, dest string, needs func(dest string) []need) string {
-	c.Title, c.Options, c.BoxOption = "Legacy and Evrima Side by Side", []string{"Start", "Change", "Cancel"}, 1
+// With c.Options set, those are its buttons: the one before Cancel is for a player who has a Legacy somewhere else already. They pick
+// its folder, and have = true: the folder returned is that Legacy.
+func (d setupDeps) installScreen(c choice, src, dest string, needs func(dest string) []need) (to string, have bool) {
+	c.Title, c.BoxOption = "Legacy and Evrima Side by Side", 1
+	if c.Options == nil {
+		c.Options = []string{"Start", "Change", "Cancel"}
+	}
+	notIt := "" // what is wrong with the folder just picked as the player's Legacy: shown once
 	c.Text += "\n\nLegacy goes to:"
 	refused := ""
 	var destErr error
@@ -236,15 +291,19 @@ func (d setupDeps) installScreen(c choice, src, dest string, needs func(dest str
 	}
 	for {
 		room, _ := d.room(needs(dest))
-		c.Box, c.After = dest, strings.TrimLeft(room+refused, "\n")
-		switch d.ui.Choose(c) {
+		c.Box, c.After, notIt = dest, strings.TrimLeft(room+refused+notIt, "\n"), ""
+		i := d.ui.Choose(c)
+		if i == len(c.Options)-1 {
+			i = -1 // Cancel
+		}
+		switch i {
 		case 0:
 			// the room again: the tick box may have changed what goes along
 			if _, fits := d.room(needs(dest)); fits && destErr == nil {
-				return dest
+				return dest, false
 			} // the screen comes back, with what to do about it under the room line
 		case 1:
-			picked := d.ui.PickFolder(filepath.Dir(dest))
+			picked := d.ui.PickFolder(pickPlace, filepath.Dir(dest))
 			if picked == "" {
 				continue
 			}
@@ -260,11 +319,27 @@ func (d setupDeps) installScreen(c choice, src, dest string, needs func(dest str
 				continue
 			}
 			dest, refused, destErr = picked, "", nil
+		case 2:
+			picked := d.ui.PickFolder(pickHave, filepath.Dir(dest))
+			if picked == "" {
+				continue
+			}
+			root, err := d.legacyIn(picked)
+			if err == nil {
+				return root, true
+			}
+			notIt = "\n\nThat folder can't be used: " + err.Error() + "."
 		default:
-			return ""
+			return "", false
 		}
 	}
 }
+
+// The folder window's titles: for Change, and for the Legacy the player has already.
+const (
+	pickPlace = "Pick Where The Isle Legacy Goes"
+	pickHave  = "Pick the Folder Legacy Is In"
+)
 
 // moveFromSteam is the main install screen when Steam's own install is the Legacy game: that folder becomes the Legacy folder of
 // its own in one rename, so the old copy is gone at once and nothing is copied; only a place the player
@@ -299,7 +374,7 @@ func (d setupDeps) moveFromSteam(s Survey) bool {
 	}
 	dest, closed := next, false
 	for {
-		if dest = d.installScreen(screen, s.Steam.Root, dest, needs); dest == "" {
+		if dest, _ = d.installScreen(screen, s.Steam.Root, dest, needs); dest == "" {
 			return false
 		}
 		if d.steamRunning == nil || !d.steamRunning() {
@@ -399,7 +474,9 @@ func (d setupDeps) steamOther(s Survey) bool {
 	if p := d.place(); p != "" && fileExists(filepath.Join(p, copyMarker)) {
 		dest = p // a copy into the player's folder that was stopped: the same folder again, where it picks up
 	}
-	dest = d.installScreen(choice{Text: evrimaScreenText(s.Steam.version(), s.Staging)}, from, dest,
+	dest, have := d.installScreen(choice{Text: evrimaScreenText(s.Steam.version(), s.Staging),
+		Options: []string{"Start", "Change", "I Already Have Legacy", "Cancel"},
+		Hints:   []string{"", "", "Pick the folder your Legacy is in. Nothing is downloaded, and your Legacy stays where it is.", ""}}, from, dest,
 		func(dest string) (n []need) {
 			if s.Staging == "" {
 				n = append(n, need{from, downloadLeft(from) + roomMargin, "the Legacy download", true})
@@ -415,6 +492,9 @@ func (d setupDeps) steamOther(s Survey) bool {
 		})
 	if dest == "" {
 		return false
+	}
+	if have {
+		return d.listAndReady(dest, readyNote{})
 	}
 	if s.Staging != "" {
 		return d.fromDownload(s, dest)
@@ -521,7 +601,7 @@ func (d setupDeps) downloadLegacy() (s Survey, ok bool) {
 		total := legacyBytes
 		switch {
 		case size != first || !depotNote(stage).Equal(note):
-			line = "Steam is downloading Legacy (about 22 GB). Keep this window open until it's done."
+			line = "Legacy is downloading through Steam. This window will continue automatically when it's finished."
 		case looks < startLooks:
 			line, total = startingDownload, 0
 		case looks == startLooks:
@@ -578,11 +658,7 @@ func (d setupDeps) fromDownload(s Survey, dest string) bool {
 	if res.Leftover != "" { // Legacy was copied to another drive, so the download is still on the disk
 		n.rest = "\n\n" + leftover(res.Leftover)
 	}
-	var closed bool
-	if n.entry, n.listed, closed = d.addToSteamLibrary(res.Dest); closed {
-		d.startSteam()
-	}
-	return d.ready(res.Dest, n)
+	return d.listAndReady(res.Dest, n)
 }
 
 // bar is a copy's progress on the player's bar; their Cancel calls cancel.
@@ -627,7 +703,7 @@ type readyNote struct {
 	entry  string // the Steam library entry: the first line
 	listed bool   // the entry is in Steam's list (entry is not a "couldn't add" note)
 	moved  bool   // Legacy was moved just now
-	saved  string // Legacy's own settings folder, when it was made now
+	saved  string // Legacy's own settings folder couldn't be made
 	evrima string // goes under the line about Evrima
 	rest   string // warnings and what a button did: last, each with its own blank line in front
 }
@@ -792,6 +868,9 @@ func (d setupDeps) fixSettings() string {
 // ("" = nothing was done).
 func (d setupDeps) downloadAgain(root string) string {
 	s := d.survey()
+	if err := checkRemovable(s, root, d.self); err != nil { // said now, not after the download
+		return replacedText(InstallResult{}, err)
+	}
 	text := "This downloads a fresh Legacy through Steam (about 22 GB) and replaces the game files in:\n  " + root +
 		"\nYour mods, settings and saves are kept. Close Legacy first."
 	if s.Staging != "" {
@@ -853,6 +932,7 @@ func (d setupDeps) readyText(root string, n readyNote) string {
 	if n.saved != "" {
 		text += "\n\n" + n.saved
 	}
+	text += "\n\n" + savedNote
 	evrima := ""
 	switch {
 	case s.Steam == nil:
@@ -888,17 +968,15 @@ func (d setupDeps) separateSaved() string {
 		return ""
 	}
 	shared, _ := savedPaths(d.base())
-	res, err := CopySaved(d.ctx, d.base())
-	switch {
-	case err != nil:
+	if _, err := CopySaved(d.ctx, d.base()); err != nil {
 		return "Couldn't make Legacy's settings folder (" + err.Error() + "). Legacy will make an empty one when it starts. Nothing in " + shared + " was changed."
-	case res.Existing:
-		return ""
-	case res.NoSource:
-		return "Legacy keeps its own settings and saves, separate from Evrima's."
 	}
-	return "Legacy has its own settings and saves now, which won't interfere with Evrima's."
+	return ""
 }
+
+// savedNote is on every ready screen: where Legacy's settings are, and what keeps them apart from Evrima's.
+const savedNote = "Legacy now keeps its settings and saves in its own folder: AppData\\Local\\TheIsle\\Saved_" + savedSuffix +
+	". For that to work, keep " + savedFlag + " in its Steam launch options."
 
 func (d setupDeps) desktopShortcut(root string) string {
 	if d.desktop == nil || d.shortcut == nil {

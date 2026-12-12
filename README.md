@@ -9,7 +9,10 @@ Free and open source, not tied to any server or mod. Play The Isle Evrima and Th
   and it is there. A desktop shortcut is there too if you want it.
 - **Settings and saves apart**: Legacy starts with `-saveddirsuffix=Legacy`, the game's own switch, so it keeps its settings, key
   bindings, saves and server favourites in `%LOCALAPPDATA%\TheIsle\Saved_Legacy`, and Evrima keeps `Saved`. The first time, your
-  current ones are copied over so Legacy starts as you left it.
+  current ones are copied over so Legacy starts as you left it. Keep that switch in The Isle Legacy's launch options in Steam
+  (right-click it > Properties): without it, Legacy uses Evrima's `Saved` again.
+- **Mods**: pak mods stay in Legacy's own `Paks` folder. Ini mods for Legacy, such as changes to `Engine.ini`, now go in
+  `%LOCALAPPDATA%\TheIsle\Saved_Legacy\Config\WindowsClient`; the ones you had in `Saved` are copied over the first time.
 
 About 22 GB of extra disk space. Steam must be running (and signed in) to play either game.
 
@@ -23,13 +26,13 @@ nothing and keeps you on that screen. A place on another drive takes a copy (eve
 | Steam has now | What happens on Start |
 |---|---|
 | Legacy | Steam's Legacy folder moves into its own folder: one rename, instant, nothing copied, so the old copy is gone at once. **Move Legacy Mods Over Too!** (ticked by default) takes your Legacy mods (`~mods`) along; untick it to delete them. Evrima mods in that folder (left from when Steam was on Evrima) are not for Legacy: they stay in Steam's folder for Evrima, whatever the box says. Then you close Steam when asked, the program sets Steam to Evrima and starts it, and Steam downloads Evrima by itself. If Steam is left open, or does not take that, you pick it: Library > right-click The Isle > Properties > Betas > `evrima`. |
-| Evrima | The program gives your Steam one command (`steam.exe +download_depot 376210 376212 923669276770277096`, the same as typing it into Steam's console); Steam downloads Legacy next to Evrima with your account, and the program moves it into place. If no download has begun after three minutes, the command is put on your clipboard and Steam's console opens, so you can paste it yourself. If Steam closes or crashes during the download, the program starts it again and the download goes on. Evrima and its folder are not changed and not downloaded again. |
+| Evrima | The program gives your Steam one command (`steam.exe +download_depot 376210 376212 923669276770277096`, the same as typing it into Steam's console); Steam downloads Legacy next to Evrima with your account, and the program moves it into place. If no download has begun after three minutes, the command is put on your clipboard and Steam's console opens, so you can paste it yourself. If Steam closes or crashes during the download, the program starts it again and the download goes on. Evrima and its folder are not changed and not downloaded again. If you have Legacy in another folder already, press **I Already Have Legacy** and pick that folder: nothing is downloaded or moved, and it goes into your Steam library. |
 | Nothing | It opens Steam's install page for The Isle (Steam installs Legacy first), then goes on as in the first row. |
 
-Run it again any time. **Repair The Isle Legacy** puts back what is missing (the file Legacy needs to find Steam, the Steam library entry
+Run it again any time. If Legacy is there but not in your Steam library, the program adds it (with Steam open it asks first). **Repair The Isle Legacy** puts back what is missing (the file Legacy needs to find Steam, the Steam library entry
 and its launch option, Legacy's settings folder) and can reset Legacy's settings (the old ones are set aside, not deleted) or
-download Legacy again through Steam (mods kept). **Uninstall The Isle Legacy** deletes only the The Isle Legacy folder, never Steam's own
-The Isle.
+download Legacy again through Steam (mods kept). **Uninstall The Isle Legacy** deletes only the Legacy folder, never Steam's own
+The Isle, and not a folder you picked yourself that has other folders in it besides the game's.
 
 ## What it never does
 

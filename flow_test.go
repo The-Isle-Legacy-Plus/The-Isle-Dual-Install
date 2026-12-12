@@ -304,7 +304,8 @@ func TestReadyTextPlayLineOnlyWithEntry(t *testing.T) {
 	if text := d.readyText(root, readyNote{entry: note}); strings.Contains(text, "Play it from") || !strings.Contains(text, savedFlag+"\nLegacy is in") {
 		t.Fatalf("the ready screen:\n%s", text)
 	}
-	if text := d.readyText(root, readyNote{entry: "added.", listed: true}); !strings.Contains(text, "added. Play it from The Isle Legacy") {
+	if text := d.readyText(root, readyNote{entry: "added.", listed: true}); !strings.Contains(text, "added. Play it from The Isle Legacy") ||
+		!strings.Contains(text, `its own folder: AppData\Local\TheIsle\Saved_Legacy.`) || !strings.Contains(text, "keep -saveddirsuffix=Legacy in") {
 		t.Fatalf("the ready screen:\n%s", text)
 	}
 }

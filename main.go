@@ -29,7 +29,7 @@ import (
 )
 
 // version is this program's own version.
-const version = "0.1.1"
+const version = "0.1.2"
 
 const helpText = `The Isle Dual Install For Legacy and Evrima
 

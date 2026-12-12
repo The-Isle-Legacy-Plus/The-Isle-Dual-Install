@@ -141,7 +141,7 @@ type shotUI struct {
 	last   string // the last line written to flow.txt
 }
 
-func (s *shotUI) PickFolder(start string) string { return s.folder }
+func (s *shotUI) PickFolder(title, start string) string { return s.folder }
 
 var (
 	shotSeen = map[string]bool{}
@@ -273,7 +273,7 @@ func (s *shotUI) Progress(title, line string, done, total int64) bool {
 	if !shotSeen[key] {
 		shotSeen[key] = true
 		shotNum[key] = shotN + 1
-		s.win.Progress(title, s.names.Replace(line), total*37/100, total)
+		s.win.Progress(title, s.names.Replace(line), done, total)
 		s.snap(title, s.names.Replace(line), "BUTTONS: Cancel")
 	}
 	if s.cancel[title] || s.waits[title] > 5000 {
@@ -356,7 +356,7 @@ func TestWindowScreens(t *testing.T) {
 	// Steam has Evrima and a finished Legacy download is waiting (cancelled after the picture)
 	l, _ = lib(t, "evrima", true)
 	legacyTree(t, stagingDir(l))
-	Setup(deps(l, false, false, pick(map[string]int{"Legacy and Evrima Side by Side": 2})))
+	Setup(deps(l, false, false, pick(map[string]int{"Legacy and Evrima Side by Side": 3})))
 
 	// Steam has no copy of the game
 	Setup(deps(t.TempDir(), false, false, pick(map[string]int{"The Isle Isn't Installed": 0}), "Waiting For Steam"))
@@ -452,6 +452,34 @@ func TestWindowScreens(t *testing.T) {
 	d = other(deps(l, false, false, script(map[string][]int{"Legacy and Evrima Side by Side": {1, 0}})), picked)
 	d.free = func(string) (int64, error) { return 4 << 30, nil }
 	Setup(d)
+
+	// Evrima in Steam and a Legacy in another folder: a wrong folder picked first, then the right one
+	l, _ = lib(t, "evrima", true)
+	picked = filepath.Join(t.TempDir(), "My Legacy")
+	if err := os.MkdirAll(picked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ownAt := picked
+	d = deps(l, false, true, nil)
+	s := d.ui.(*shotUI)
+	s.names = strings.NewReplacer(l, `C:\Program Files (x86)\Steam`, filepath.Dir(ownAt), `D:\Games`, "the Legacy download needs about 1 GB", "the Legacy download needs about 22 GB")
+	s.folder = ownAt
+	tries := 0
+	s.answer = func(c choice) int {
+		if c.Title != "Legacy and Evrima Side by Side" {
+			return len(c.Options) - 1
+		}
+		if tries++; tries == 2 {
+			legacyTree(t, ownAt)
+		}
+		return 2
+	}
+	Setup(d)
+
+	// a Legacy that is not in the Steam library, with Steam open: Not Now
+	l, _ = lib(t, "evrima", true)
+	legacyTree(t, copyOf(l))
+	Setup(deps(l, true, true, script(nil)))
 }
 
 // TestFolderPickerOpens: Change's folder picker is Windows' own. It opens over the window at the folder it was given (here Steam's
@@ -468,7 +496,7 @@ func TestFolderPickerOpens(t *testing.T) {
 		at = os.Getenv("ProgramFiles")
 	}
 	got := make(chan string, 1)
-	go func() { got <- win.PickFolder(at) }()
+	go func() { got <- win.PickFolder(pickPlace, at) }()
 	var dlg uintptr
 	for try := 0; try < 100 && (dlg == 0 || dlg == win.hwnd); try++ {
 		time.Sleep(100 * time.Millisecond)
@@ -490,22 +518,49 @@ func TestFolderPickerOpens(t *testing.T) {
 	}
 }
 
-// A Cancel holds for the whole wait, through title changes and a wheel turning into a bar; a wait after a question starts
+// TestWaitGrowsForALongerText: a wait whose text gets longer under the same title (the Legacy download) shows all of it.
+func TestWaitGrowsForALongerText(t *testing.T) {
+	if os.Getenv("DUALINSTALL_WINDOW_TEST") == "" {
+		t.Skip("set DUALINSTALL_WINDOW_TEST=1 to open a real window")
+	}
+	win := sharedWinUI()
+	defer win.Close()
+	room := func(line string) int32 {
+		win.Progress("Downloading Legacy", line, 0, 0)
+		time.Sleep(500 * time.Millisecond)
+		var r winRect
+		user32.NewProc("GetWindowRect").Call(win.bodyW, uintptr(unsafe.Pointer(&r)))
+		return r.Bottom - r.Top
+	}
+	one := room("Starting...")
+	if three := room("one\ntwo\nthree"); three < 3*one {
+		t.Errorf("three lines of text have room for %d, one line takes %d", three, one)
+	}
+	if short := room("Starting..."); short < 3*one {
+		t.Errorf("a shorter text made the window jump back (%d)", short)
+	}
+}
+
+// A Cancel holds for the whole wait, through title changes and new lines; a new line alone needs no new controls, the same line
+// nothing at all; a wait after a question starts
 // fresh. No window: setProgress only changes the view.
 func TestCancelHoldsUntilTheNextQuestion(t *testing.T) {
 	u := newWinUI()
-	if msg, c := u.setProgress("Moving Legacy", "Starting...", 0, 0); c || msg != wmApplyView {
+	if msg, c := u.setProgress("Moving Legacy", "Starting..."); c || msg != wmApplyView {
 		t.Fatalf("first wait: cancelled %v, message %#x", c, msg)
 	}
 	u.cancelled = true // the player presses Cancel
-	if msg, c := u.setProgress("Copying Legacy", "a file", 1, 10); !c || msg != wmApplyView {
+	if msg, c := u.setProgress("Copying Legacy", "a file"); !c || msg != wmApplyView {
 		t.Errorf("new title on the same wait: cancelled %v (want true), message %#x", c, msg)
 	}
-	if _, c := u.setProgress("Copying Legacy", "another file", 2, 10); !c {
-		t.Error("the bar moving on lost the Cancel")
+	if msg, c := u.setProgress("Copying Legacy", "another file"); !c || msg != wmProgressNudge {
+		t.Errorf("the next file: cancelled %v (want true), message %#x", c, msg)
+	}
+	if msg, c := u.setProgress("Copying Legacy", "another file"); !c || msg != 0 {
+		t.Errorf("the same file again: cancelled %v (want true), message %#x", c, msg)
 	}
 	u.v = view{title: "A Question"} // a question came in between (the Cancel is still set)
-	if _, c := u.setProgress("Closing Steam", "", 0, 0); c {
+	if _, c := u.setProgress("Closing Steam", ""); c {
 		t.Error("a wait after a question starts cancelled")
 	}
 }

@@ -59,8 +59,8 @@ func (u *consoleUI) Choose(c choice) int {
 }
 
 // PickFolder is the window's folder picker as a typed line.
-func (u *consoleUI) PickFolder(start string) string {
-	say("Type the folder The Isle Legacy should go in and press Enter (just Enter = no change). Now: " + start)
+func (u *consoleUI) PickFolder(title, start string) string {
+	say(title + ": type the folder and press Enter (just Enter = no change). Now: " + start)
 	fmt.Print("> ")
 	s, _ := u.in.ReadString('\n')
 	return strings.Trim(strings.TrimSpace(s), `"`)

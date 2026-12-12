@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -184,8 +185,8 @@ func TestSetupUsesAWaitingDownloadInALibraryWithNoGames(t *testing.T) {
 	if !Setup(d) {
 		t.Fatal(u.titles())
 	}
-	// one install screen for an Evrima PC: Start, Change or Cancel, and it names the waiting download
-	if first := u.asked[0]; len(first.Options) != 3 || first.Options[0] != "Start" || first.Options[1] != "Change" || !strings.Contains(first.Text, stagingDir(empty)) {
+	// one install screen for an Evrima PC, and it names the waiting download
+	if first := u.asked[0]; strings.Join(first.Options, ", ") != "Start, Change, I Already Have Legacy, Cancel" || !strings.Contains(first.Text, stagingDir(empty)) {
 		t.Fatalf("the Evrima install screen: %v\n%s", first.Options, first.Text)
 	}
 	if !isLegacyBuild(filepath.Join(empty, "steamapps", "common", copyName)) {
@@ -445,7 +446,7 @@ type fakeUI struct {
 	folder string         // what the folder picker returns
 }
 
-func (u *fakeUI) PickFolder(start string) string { return u.folder }
+func (u *fakeUI) PickFolder(title, start string) string { return u.folder }
 
 func (u *fakeUI) Choose(c choice) int {
 	c.Text = c.plain() // a screen as the console prints it: the text box's folder is a line of the text
@@ -838,43 +839,149 @@ func TestSizeOfAFileStillBeingWritten(t *testing.T) {
 // TestSteamRunningWritesTheEntryThenWaitsForSteamToClose: the entry goes in while Steam runs; Steam then closes and writes its old
 // list back (what it may do), and the entry is put back before the player starts Steam again.
 func TestSteamRunningWritesTheEntryThenWaitsForSteamToClose(t *testing.T) {
+	for _, add := range []int{0, 1} { // Add, or Not Now and then Repair Legacy on the ready screen
+		l, _ := lib(t, "evrima", true)
+		copyRoot := filepath.Join(l, "steamapps", "common", copyName)
+		legacyTree(t, copyRoot)
+		cfg := steamCfg(t, "123")
+		file := filepath.Join(cfg, shortcutsFile)
+		var repair []int
+		if add == 1 {
+			repair = []int{0}
+		}
+		u := &fakeUI{answer: pick(map[string]int{"Add The Isle Legacy to Steam": add}, repair...)}
+		d := setupFor(t, l, u, true, cfg, t.TempDir(), "")
+		var pages []string // the Steam links the setup opens
+		d.steam = func(p string) error { pages = append(pages, p); return nil }
+		calls := 0
+		d.steamRunning = func() bool {
+			calls++
+			if calls == 1 && fileExists(file) {
+				t.Fatal("Steam's list was written before the player was asked")
+			}
+			if calls < 4 {
+				return true
+			}
+			if calls == 4 { // Steam closes, writing back the list it read when it started (without the entry)
+				if b, _ := os.ReadFile(file); !strings.Contains(string(b), "The Isle Legacy") {
+					t.Fatal("the entry was not written while Steam ran")
+				}
+				os.Remove(file)
+			}
+			return false
+		}
+		if !Setup(d) {
+			t.Fatal(u.titles())
+		}
+		if b, _ := os.ReadFile(file); !strings.Contains(string(b), "The Isle Legacy") {
+			t.Fatal("the entry Steam dropped as it closed was not put back")
+		}
+		if u.waits["Closing Steam"] == 0 || u.waits["Close Steam To Continue"] != 0 {
+			t.Fatalf("Steam should be closed by the program, without asking the player: %v", u.waits)
+		}
+		if got := strings.Join(pages, " "); got != "exit nav/games/details/"+steamAppID {
+			t.Fatalf("Steam should get its exit link and then be started again, got: %s", got)
+		}
+		says := asked(u, "Legacy Is Installed").Text
+		if add == 1 {
+			if first := u.asked[1].Text; !strings.Contains(first, "isn't in your Steam library yet") || strings.Contains(first, "Play it from") {
+				t.Fatalf("after Not Now the ready screen says:\n%s", first)
+			}
+			says = asked(u, "Repair The Isle Legacy").Text
+		}
+		if !strings.Contains(says, "when Steam starts again") {
+			t.Fatalf("no word about starting Steam again:\n%s", says)
+		}
+	}
+}
+
+// TestLegacyMissingFromTheLibraryIsAddedOnOpening: with Steam closed there is nothing to ask, and the next run has nothing to add.
+func TestLegacyMissingFromTheLibraryIsAddedOnOpening(t *testing.T) {
 	l, _ := lib(t, "evrima", true)
 	copyRoot := filepath.Join(l, "steamapps", "common", copyName)
 	legacyTree(t, copyRoot)
 	cfg := steamCfg(t, "123")
-	file := filepath.Join(cfg, shortcutsFile)
-	u := &fakeUI{answer: pick(nil, 0)} // ready: Repair Legacy (it puts the entry back), Back, then Done
-	d := setupFor(t, l, u, true, cfg, t.TempDir(), "")
-	var pages []string // the Steam links the setup opens
-	d.steam = func(p string) error { pages = append(pages, p); return nil }
-	calls := 0
-	d.steamRunning = func() bool {
-		calls++
-		if calls < 3 {
-			return true
+	for run, says := range []string{"was added to your Steam library", "Play it from The Isle Legacy"} {
+		u := &fakeUI{answer: pick(nil)}
+		if !Setup(setupFor(t, l, u, false, cfg, t.TempDir(), "")) || len(u.asked) != 1 || !strings.Contains(u.asked[0].Text, says) {
+			t.Fatalf("run %d: %s\n%s", run+1, u.titles(), u.asked[0].Text)
 		}
-		if calls == 3 { // Steam closes, writing back the list it read when it started (without the entry)
-			if b, _ := os.ReadFile(file); !strings.Contains(string(b), "The Isle Legacy") {
-				t.Fatal("the entry was not written while Steam ran")
+		if !inSteamLibrary(cfg, gameExe(copyRoot)) {
+			t.Fatalf("run %d: Legacy is not in the library", run+1)
+		}
+	}
+}
+
+// TestThePlayersOwnLegacyStaysWhereItIs: an Evrima PC with a Legacy in some other folder. Wrong folders are named as wrong, the right
+// one goes into the Steam library with nothing moved or downloaded, the next run finds it, and it is never deleted with the other
+// things that are in its folder.
+func TestThePlayersOwnLegacyStaysWhereItIs(t *testing.T) {
+	l, steams := lib(t, "evrima", true)
+	games := t.TempDir()
+	own := filepath.Join(games, "My Legacy")
+	legacyTree(t, own)
+	evrima := filepath.Join(games, "Evrima Backup")
+	evrimaTree(t, evrima)
+	if err := os.MkdirAll(stagingDir(l), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, base := steamCfg(t, "123"), filepath.Join(t.TempDir(), "TheIsle")
+	writeFiles(t, base, map[string]string{"Saved/Config/WindowsClient/GameUserSettings.ini": "res"})
+	picks := []struct{ folder, wrong string }{
+		{"", ""},
+		{t.TempDir(), "no Legacy in it"},
+		{steams, "Steam's own The Isle folder"},
+		{stagingDir(l), "Steam's download folder"},
+		{evrima, "Evrima in it"},
+		{filepath.Join(own, "TheIsle"), ""}, // one folder too deep
+	}
+	for _, steamOpen := range []bool{false, true} {
+		os.Remove(filepath.Join(cfg, shortcutsFile))
+		os.Remove(filepath.Join(base, placeFile))
+		u, n, running := &fakeUI{}, 0, steamOpen
+		u.answer = func(c choice) int {
+			if c.Title != "Legacy and Evrima Side by Side" {
+				return len(c.Options) - 1
 			}
-			os.Remove(file)
+			if n > 0 && picks[n-1].wrong != "" && !strings.Contains(c.Text, picks[n-1].wrong) || n == 1 && strings.Contains(c.Text, "can't be used") {
+				t.Errorf("after picking %q the screen says:\n%s", picks[n-1].folder, c.Text)
+			}
+			u.folder = picks[n].folder
+			n++
+			return slices.Index(c.Options, "I Already Have Legacy")
 		}
-		return false
+		d := setupFor(t, l, u, false, cfg, t.TempDir(), base)
+		d.steamRunning = func() bool { return running }
+		d.steam = func(page string) error { running = page != "exit"; return nil }
+		d.depot = func() error { t.Error("Legacy was downloaded"); return nil }
+		if !Setup(d) || n != len(picks) || running != steamOpen {
+			t.Fatalf("after %d picks, Steam running %v: %s", n, running, u.titles())
+		}
+		if r := asked(u, "Legacy Is Installed").Text; !strings.Contains(r, "added to your Steam library") || !strings.Contains(r, own) {
+			t.Fatalf("the ready screen:\n%s", r)
+		}
+		if !isLegacyBuild(own) || !inSteamLibrary(cfg, gameExe(own)) || isLegacyBuild(filepath.Join(filepath.Dir(steams), copyName)) {
+			t.Fatal("the player's Legacy moved, or is not in the library")
+		}
 	}
-	if !Setup(d) {
-		t.Fatal(u.titles())
+
+	u := &fakeUI{answer: pick(map[string]int{"Uninstall The Isle Legacy?": 0}, 2)}
+	writeFiles(t, own, map[string]string{"Photos/me.jpg": "x"})
+	d := setupFor(t, l, u, false, cfg, t.TempDir(), base)
+	if !Setup(d) || u.asked[0].Title != "Legacy Is Installed" {
+		t.Fatalf("the next run does not find it: %s", u.titles())
 	}
-	if b, _ := os.ReadFile(file); !strings.Contains(string(b), "The Isle Legacy") {
-		t.Fatal("the entry Steam dropped as it closed was not put back")
+	if got := asked(u, "Nothing Was Deleted").Text; !strings.Contains(got, "Photos") || !fileExists(filepath.Join(own, "Photos", "me.jpg")) || !isLegacyBuild(own) {
+		t.Fatalf("a folder with more than Legacy in it: %s\n%s", u.titles(), got)
 	}
-	if u.waits["Closing Steam"] == 0 || u.waits["Close Steam To Continue"] != 0 {
-		t.Fatalf("Steam should be closed by the program, without asking the player: %v", u.waits)
+	d.survey = func(...string) Survey { return surveyLibs([]string{l}, own) } // Setup does this from the folder it wrote down
+	d.depot = func() error { t.Error("Legacy was downloaded for a folder it cannot be replaced in"); return nil }
+	if got := d.downloadAgain(own); !strings.Contains(got, "Photos") {
+		t.Fatalf("Reinstall on it: %q", got)
 	}
-	if got := strings.Join(pages, " "); got != "exit nav/games/details/"+steamAppID {
-		t.Fatalf("Steam should get its exit link and then be started again, got: %s", got)
-	}
-	if r := asked(u, "Repair The Isle Legacy"); !strings.Contains(r.Text, "when Steam starts again") {
-		t.Fatalf("no word about starting Steam again:\n%s", r.Text)
+	os.RemoveAll(filepath.Join(own, "Photos"))
+	if err := checkRemovable(d.survey(own), own, ""); err != nil {
+		t.Fatalf("only Legacy in the folder: %v", err)
 	}
 }
 

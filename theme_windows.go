@@ -53,7 +53,7 @@ var (
 	colBtnTop    = rgb(33, 58, 42) // the other buttons
 	colBtnBot    = rgb(24, 43, 31)
 	colBtnEdge   = rgb(47, 81, 57)
-	colTrack     = rgb(27, 40, 34) // the empty part of a progress bar
+	colTrack     = rgb(27, 40, 34) // a text box's ground, and what the wheel's dots fade to
 	colWhite     = rgb(255, 255, 255)
 )
 
@@ -229,7 +229,7 @@ func (u *winUI) drawTick(d *drawItem) {
 	draw(label, u.fontButton, colText, r, dtLeft|dtVCenter|dtSingle|dtNoPrefix|dtEllipsis)
 }
 
-// paint draws the band at the top (skull, name, line under it), the progress bar and the panel around the text box; the controls
+// paint draws the band at the top (skull, name, line under it), the wheel of a wait and the panel around the text box; the controls
 // draw themselves.
 func (u *winUI) paint(hwnd uintptr) {
 	var ps paintStruct
@@ -268,40 +268,28 @@ func (u *winUI) paint(hwnd uintptr) {
 	if u.boxOn {
 		u.panel(hdc, u.box, colTrack, colTrack, colEdge, 1)
 	}
-	if u.barOn && u.spin { // a wait of unknown length (Steam downloading): a spinning wheel, not a bar that starts over
+	if u.wheelOn {
 		u.spinner(hdc)
-	} else if u.barOn {
-		u.panel(hdc, u.bar, colTrack, colTrack, colEdge, 1)
-		fill := u.bar
-		fill.Right = fill.Left + (fill.Right-fill.Left)*int32(u.barPos)/1000
-		if fill.Right > fill.Left {
-			g := u.roundRgn(u.bar)
-			pSelectClipRgn.Call(hdc, g)
-			gradient(hdc, fill, colGreenTop, colGreenBot)
-			pSelectClipRgn.Call(hdc, 0)
-			pDeleteObject.Call(g)
-		}
 	}
 }
 
-// spinDots is how many dots make the wheel; barPos/1000 of a turn says which one is brightest.
+// spinDots is how many dots make the wheel.
 const spinDots = 12
 
-// spinner paints a ring of dots in the middle of the bar's place, the brightest at barPos, the ones behind it fading out. GDI+
+// spinner paints a ring of dots in the middle of the wheel's place, the brightest at spinDot, the ones behind it fading out. GDI+
 // draws them with smooth edges (GDI's were jagged); GDI regions only if GDI+ cannot start.
 func (u *winUI) spinner(hdc uintptr) {
-	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&u.bar)), u.page) // smooth edges blend with what is under them: start clean
-	h := u.bar.Bottom - u.bar.Top
-	cx, cy := float64(u.bar.Left+u.bar.Right)/2, float64(u.bar.Top)+float64(h)/2
+	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&u.wheel)), u.page) // smooth edges blend with what is under them: start clean
+	h := u.wheel.Bottom - u.wheel.Top
+	cx, cy := float64(u.wheel.Left+u.wheel.Right)/2, float64(u.wheel.Top)+float64(h)/2
 	dot := float64(h) / 12 // a dot's radius: small enough that the twelve stand apart
 	ring := float64(h)/2 - dot
-	head := u.barPos * spinDots / 1000
 	g := gdipGraphics(hdc)
 	if g != 0 {
 		defer pGdipDeleteGraphics.Call(g)
 	}
 	for i := 0; i < spinDots; i++ {
-		behind := (head - i + spinDots) % spinDots                    // 0 = the brightest
+		behind := (u.spinDot - i + spinDots) % spinDots               // 0 = the brightest
 		c := mix(colGreenTop, colTrack, 0.7*float64(behind)/spinDots) // the last ones stay faintly visible: a full ring
 		a := 2 * math.Pi * float64(i) / spinDots
 		x, y, d := int32(cx+ring*math.Sin(a)-dot), int32(cy-ring*math.Cos(a)-dot), int32(2*dot)

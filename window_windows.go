@@ -13,9 +13,9 @@ import (
 )
 
 // The setup's small native window. Plain Windows controls from the standard library's
-// syscall layer: a title, some text and buttons, with a band at the top and a progress bar drawn in dinocalls.com's look
+// syscall layer: a title, some text and buttons, with a band at the top and a turning wheel drawn in dinocalls.com's look
 // (theme_windows.go). It listens on nothing, opens no port, takes no login and no
-// typing, and keeps nothing; it exists only while a question or a progress bar is on screen.
+// typing, and keeps nothing; it exists only while a question or a wait is on screen.
 //
 // One goroutine owns the window (Windows wants all of a window's messages on the thread that made it); the rest of the
 // program talks to it through winUI's methods, which return when the player has clicked.
@@ -173,9 +173,7 @@ type view struct {
 	box      string // a folder in a text box under the body ("" = none), button boxBtn beside it, after under it
 	boxBtn   int
 	after    string
-	progress bool // a bar and a Cancel button instead of the choice buttons
-	done     int64
-	total    int64
+	progress bool // the wheel and a Cancel button instead of the choice buttons
 	rebuild  bool // the controls must be made again (a new question or the first progress call)
 }
 
@@ -186,7 +184,8 @@ type winUI struct {
 	ready     chan struct{}
 	startOnce sync.Once
 	result    chan int // the answer to the question on screen
-	pickStart string   // where the folder picker opens
+	pickTitle string   // the folder picker's title
+	pickStart string   // where it opens
 	picked    chan string
 	cancelled bool
 	failed    error
@@ -203,13 +202,12 @@ type winUI struct {
 	fontButton, fontMark, fontSub uintptr // theme_windows.go
 	fontTick                      uintptr
 	page, icon                    uintptr // the page's brush, the skull at the top
-	bar                           winRect // the progress bar, drawn by paint
-	barOn, spin                   bool    // spin: the bar's place holds the spinning wheel (a wait of unknown length)
-	barPos                        int     // of 1000
+	wheel                         winRect // the spinning wheel's place, drawn by paint
+	wheelOn                       bool
 	scale                         float64
 	spinDot                       int  // the wheel's brightest dot, 0 to spinDots-1
 	bodyScroll                    bool // the body is a scrolling text box: it is taller than the screen has room for
-	lastNudge                     time.Time
+	bodyH                         int32
 }
 
 func newWindowUI() ui { return newWinUI() }
@@ -325,9 +323,9 @@ func wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		return 0
 	case wmPickFolder:
 		u.mu.Lock()
-		start := u.pickStart
+		title, start := u.pickTitle, u.pickStart
 		u.mu.Unlock()
-		u.picked <- browseFolder(hwnd, start)
+		u.picked <- browseFolder(hwnd, title, start)
 		return 0
 	case wmTimer:
 		u.spinStep()
@@ -403,7 +401,7 @@ func (u *winUI) command(id int) {
 	}
 }
 
-// closeView is the X button (and Esc): a question is answered "close" (-1), a progress bar is cancelled; the window stays for
+// closeView is the X button (and Esc): a question is answered "close" (-1), a wait is cancelled; the window stays for
 // what follows.
 func (u *winUI) closeView() {
 	u.mu.Lock()
@@ -556,7 +554,7 @@ func (u *winUI) apply() {
 	ow, oh := r.Right-r.Left, r.Bottom-r.Top
 	left, top := wa.Left+(wa.Right-wa.Left-ow)/2, max(wa.Top+(wa.Bottom-wa.Top-oh)/3, wa.Top)
 	pSetWindowPos.Call(u.hwnd, hwndTop, uintptr(left), uintptr(top), uintptr(ow), uintptr(oh), swpShowWindow)
-	pInvalidateRect.Call(u.hwnd, 0, 1) // the band and the bar are painted, not controls
+	pInvalidateRect.Call(u.hwnd, 0, 1) // the band and the wheel are painted, not controls
 	pShowWindow.Call(u.hwnd, swShow)
 	if steamInFront() { // Steam comes to the front when it is given the download, and Windows lets nobody else push in front of it
 		pSetWindowPos.Call(u.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
@@ -594,7 +592,7 @@ func (u *winUI) layout(v view, bodyMax int32) (height, bodyH int32) {
 			pDestroyWindow.Call(h)
 		}
 	}
-	u.tipW, u.titleW, u.bodyW, u.tickW, u.boxW, u.afterW, u.btnW, u.barOn, u.boxOn, u.bodyScroll = 0, 0, 0, 0, 0, 0, nil, false, false, false
+	u.tipW, u.titleW, u.bodyW, u.tickW, u.boxW, u.afterW, u.btnW, u.wheelOn, u.boxOn, u.bodyScroll = 0, 0, 0, 0, 0, 0, nil, false, false, false
 	pKillTimer.Call(u.hwnd, progressTick)
 
 	margin, innerW := u.sc(26), u.sc(clientW)-2*u.sc(26)
@@ -614,6 +612,7 @@ func (u *winUI) layout(v view, bodyMax int32) (height, bodyH int32) {
 	} else {
 		u.bodyW, _ = u.label(body, u.fontBody, margin, y, innerW)
 	}
+	u.bodyH = bodyH
 	y += bodyH
 
 	// The text box: the folder on a panel (paint draws it), its button at the right of the same row, and the text under the row.
@@ -650,13 +649,8 @@ func (u *winUI) layout(v view, bodyMax int32) (height, bodyH int32) {
 
 	labels := v.buttons
 	if v.progress {
-		h := u.sc(14)
-		u.spin = v.total <= 0
-		if u.spin { // the spinning wheel (spinner) needs more room than a bar
-			h = u.sc(36)
-		}
-		u.bar, u.barOn, u.barPos = winRect{margin, y, margin + innerW, y + h}, true, 0
-		u.setBar(v)
+		h := u.sc(36)
+		u.wheel, u.wheelOn = winRect{margin, y, margin + innerW, y + h}, true
 		pSetTimer.Call(u.hwnd, progressTick, spinStepMs, 0)
 		y += h + u.sc(20)
 		labels = []string{"Cancel"}
@@ -784,19 +778,8 @@ func (u *winUI) addTips(hints []string, width int32) {
 	}
 }
 
-func (u *winUI) setBar(v view) {
-	if u.barOn && v.total > 0 {
-		u.moveBar(int(v.done * 1000 / v.total))
-	}
-}
-
-// moveBar sets the bar to pos of 1000 and has it drawn again.
-func (u *winUI) moveBar(pos int) {
-	u.barPos = pos
-	pInvalidateRect.Call(u.hwnd, uintptr(unsafe.Pointer(&u.bar)), 0)
-}
-
-// nudge updates the text and the bar of a progress view without remaking the controls.
+// nudge updates the text of a progress view without remaking the controls, unless the new text needs more lines than there is room
+// for (a shorter one keeps the room: the window does not jump with every file name of a copy).
 func (u *winUI) nudge() {
 	u.mu.Lock()
 	v := u.v
@@ -804,22 +787,27 @@ func (u *winUI) nudge() {
 	if !v.progress || u.bodyW == 0 {
 		return
 	}
-	body := v.body
+	body := u.fitWide(v.body, u.fontBody, u.sc(clientW)-2*u.sc(26))
+	if _, h := u.measure(body, u.fontBody, u.sc(clientW)-2*u.sc(26)); h > u.bodyH && !u.bodyScroll {
+		u.mu.Lock()
+		u.v.rebuild = true
+		u.mu.Unlock()
+		u.apply()
+		return
+	}
 	if u.bodyScroll {
 		body = strings.ReplaceAll(body, "\n", "\r\n") // a text box's line break
 	}
 	withStr(body, func(p uintptr) { pSetWindowText.Call(u.bodyW, p) })
-	u.setBar(v)
 }
 
-// spinStep is the wheel's timer step: on a wait whose length is not known (a wait for Steam) it turns the wheel one dot on, so
-// the player sees something is alive.
+// spinStep is the wheel's timer step: it turns the wheel one dot on, so the player sees something is alive.
 func (u *winUI) spinStep() {
-	if !u.barOn || !u.spin {
+	if !u.wheelOn {
 		return
 	}
 	u.spinDot = (u.spinDot + 1) % spinDots
-	u.moveBar((u.spinDot*1000 + spinDots - 1) / spinDots) // rounded up, so the spinner's barPos*spinDots/1000 gives back spinDot
+	pInvalidateRect.Call(u.hwnd, uintptr(unsafe.Pointer(&u.wheel)), 0)
 }
 
 func (u *winUI) post(msg uintptr) { pPostMessage.Call(u.hwnd, msg, 0, 0) }
@@ -856,19 +844,16 @@ func (u *winUI) setQuestion(c choice) {
 }
 
 // PickFolder shows Windows' own folder picker over the window and returns the folder picked ("" = none).
-func (u *winUI) PickFolder(start string) string {
+func (u *winUI) PickFolder(title, start string) string {
 	if err := u.start(); err != nil {
 		return ""
 	}
 	u.mu.Lock()
-	u.pickStart = start
+	u.pickTitle, u.pickStart = title, start
 	u.mu.Unlock()
 	u.post(wmPickFolder)
 	return <-u.picked
 }
-
-// pickTitle is the folder picker's title.
-const pickTitle = "Pick Where The Isle Legacy Goes"
 
 var (
 	clsidFileOpenDialog = comGUID{0xDC1C5A9C, 0xE88A, 0x4DDE, [8]byte{0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}}
@@ -879,7 +864,7 @@ var (
 // browseFolder runs Windows' folder picker on the window's own thread and returns the folder picked ("" = cancelled, or not a
 // folder on a drive). It is the Explorer one (IFileOpenDialog), because it opens inside start with the address at the top: the older
 // tree picker only selects start, far down a tree that opens scrolled to its top.
-func browseFolder(owner uintptr, start string) string {
+func browseFolder(owner uintptr, title, start string) string {
 	const (
 		fosPickFolders     = 0x20
 		fosForceFileSystem = 0x40
@@ -896,7 +881,7 @@ func browseFolder(owner uintptr, start string) string {
 	var opts uint32
 	vcall(dlg, 10, uintptr(unsafe.Pointer(&opts)))                 // GetOptions
 	vcall(dlg, 9, uintptr(opts|fosPickFolders|fosForceFileSystem)) // SetOptions
-	withStr(pickTitle, func(t uintptr) { vcall(dlg, 17, t) })      // SetTitle
+	withStr(title, func(t uintptr) { vcall(dlg, 17, t) })          // SetTitle
 	var at uintptr
 	withStr(start, func(f uintptr) {
 		shell32.NewProc("SHCreateItemFromParsingName").Call(f, 0, uintptr(unsafe.Pointer(&iidShellItem)), uintptr(unsafe.Pointer(&at)))
@@ -933,41 +918,41 @@ func tickText(v view) string {
 	return v.tick + " (not ticked)"
 }
 
-// Progress shows (or updates) a bar and returns whether the player has cancelled.
-func (u *winUI) Progress(title, line string, done, total int64) bool {
+// Progress shows (or updates) a wait with the turning wheel, also when the total is known (only the terminal counts), and returns
+// whether the player has cancelled.
+func (u *winUI) Progress(title, line string, _, _ int64) bool {
 	if err := u.start(); err != nil {
 		return false
 	}
-	msg, c := u.setProgress(title, line, done, total)
+	msg, c := u.setProgress(title, line)
 	if msg != 0 {
 		u.post(msg)
 	}
 	return c
 }
 
-// setProgress puts the bar's view in place and returns the message the window thread needs (0 = none) and whether the player has
-// cancelled. A Cancel holds until the next question (Choose resets it): a wait that changes its title, or a wheel that turns into
-// a bar, is still the wait the player cancelled.
-func (u *winUI) setProgress(title, line string, done, total int64) (msg uintptr, cancelled bool) {
+// setProgress puts the wait's view in place and returns the message the window thread needs (0 = none) and whether the player has
+// cancelled. A Cancel holds until the next question (Choose resets it): a wait that changes its title is still the wait the player
+// cancelled.
+func (u *winUI) setProgress(title, line string) (msg uintptr, cancelled bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	was := u.v
-	rebuild := !was.progress || was.title != title || (was.total > 0) != (total > 0) // a bar and the wheel need different room
-	u.v = view{title: title, body: line, progress: true, done: done, total: total, rebuild: rebuild || was.rebuild}
+	rebuild := !was.progress || was.title != title
+	u.v = view{title: title, body: line, progress: true, rebuild: rebuild || was.rebuild}
 	if !was.progress {
 		u.cancelled = false
 	}
 	switch {
 	case rebuild:
 		msg = wmApplyView
-	case (was.body != line || was.done != done || was.total != total) && (done == total || time.Since(u.lastNudge) > 60*time.Millisecond):
-		u.lastNudge = time.Now() // a bar needs a redraw a few times a second, not once per chunk of a download
+	case was.body != line:
 		msg = wmProgressNudge
 	}
 	return msg, u.cancelled
 }
 
-// Close hides the window (the next question or bar shows it again).
+// Close hides the window (the next question or wait shows it again).
 func (u *winUI) Close() {
 	if u.hwnd == 0 {
 		return
