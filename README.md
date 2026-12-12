@@ -11,8 +11,6 @@ Free and open source, not tied to any server or mod. Play The Isle Evrima and Th
   bindings, saves and server favourites in `%LOCALAPPDATA%\TheIsle\Saved_Legacy`, and Evrima keeps `Saved`. The first time, your
   current ones are copied over so Legacy starts as you left it. Keep that switch in The Isle Legacy's launch options in Steam
   (right-click it > Properties): without it, Legacy uses Evrima's `Saved` again.
-- **Mods**: pak mods stay in Legacy's own `Paks` folder. Ini mods for Legacy, such as changes to `Engine.ini`, now go in
-  `%LOCALAPPDATA%\TheIsle\Saved_Legacy\Config\WindowsClient`; the ones you had in `Saved` are copied over the first time.
 
 About 22 GB of extra disk space. Steam must be running (and signed in) to play either game.
 
