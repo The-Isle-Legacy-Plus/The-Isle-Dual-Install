@@ -1,0 +1,87 @@
+# Builds "The Isle Dual Install.exe" on GitHub's servers with build.ps1, the same script anyone can run at home: the same
+# source and the same Go version (go.mod) give the same bytes, so the SHA-256 printed here can be checked against your own build.
+#
+# Every push and pull request: go vet, go test, the build.
+# A version tag (v1.2.3): the same build, its SHA256SUMS, and the unsigned program as a downloadable artifact.
+#
+# Code signing (SignPath Foundation) stays off until the project is accepted and the repository has the variables
+# SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG and the secret SIGNPATH_API_TOKEN.
+# Then each tag's build is sent to SignPath, a person approves it there, and the signed program comes back with its own
+# SHA256SUMS. Signing adds a signature inside the exe, so the signed file's hash differs from the reproducible build's;
+# both are published.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      GOWORK: "off"
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -count=1 ./...
+      - name: build
+        shell: pwsh
+        run: ./build.ps1 -Out dist
+      - name: upload the unsigned program
+        id: upload
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheIsleDualInstall-${{ github.ref_name }}-unsigned
+          path: dist/
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: send to SignPath and wait for the approval there
+        uses: SignPath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: hash the signed program
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 "signed/The Isle Dual Install.exe").Hash.ToLower()
+          "$h  The Isle Dual Install.exe" | Set-Content -Encoding ascii signed/SHA256SUMS
+          "signed  $h"
+      - name: upload the signed program
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheIsleDualInstall-${{ github.ref_name }}-signed
+          path: signed/
+          if-no-files-found: error

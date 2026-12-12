@@ -1,0 +1,5 @@
+# The program builds byte for byte the same everywhere: the same line endings on every checkout.
+* text=auto eol=lf
+*.exe binary
+*.syso binary
+*.ico binary
