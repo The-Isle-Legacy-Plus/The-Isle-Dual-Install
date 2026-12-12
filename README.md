@@ -2,11 +2,13 @@
 
 Free and open source. Play The Isle Evrima and The Isle Legacy without switching Steam branches again.
 
+This is a fan-made program. It is not affiliated with or endorsed by Afterthought LLC, the developers of The Isle.
+
 **[Download the latest version](https://github.com/The-Isle-Legacy-Plus/The-Isle-Dual-Install/releases/latest)**
 
 - **Steam keeps Evrima:** this way Steam keeps updating Evrima by itself.
 - **Legacy gets a folder of its own:** `steamapps\common\The Isle Legacy`, next to Steam's default folder, or a place you pick.
-- **The Isle Legacy in your Steam library:** the program adds it as a non-Steam shortcut, then restarts Steam so the
+- **The Isle Legacy in your Steam library:** the program adds it as a non-Steam shortcut, with its own Legacy pictures, then restarts Steam so the
   shortcut shows up. You can get a desktop shortcut too.
 - **Settings and saves stay separate:** Legacy uses `%LOCALAPPDATA%\TheIsle\Saved_Legacy`, and Evrima keeps the default `Saved`. The
   first time, your current settings and saves are copied over, so Legacy starts as you left it.
@@ -42,6 +44,8 @@ You can run the program again at any time:
 - **Your list of non-Steam games** (`userdata\<account>\config\shortcuts.vdf`) gets one entry, The Isle Legacy.
 - **The Isle's branch** (`BetaKey` in `steamapps\appmanifest_376210.acf`) is set to `evrima`, the same as picking it under Betas in
   Steam.
+- **The pictures of The Isle Legacy** (`userdata\<account>\config\grid`) are made on your PC from Steam's own pictures of The Isle.
+  Pictures you picked yourself stay.
 
 Steam is closed while its files are changed, then started again. The old list and the old branch file are kept next to the new ones as
 backups.

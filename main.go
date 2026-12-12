@@ -29,7 +29,10 @@ import (
 )
 
 // version is this program's own version.
-const version = "0.1.2"
+const version = "0.1.3"
+
+// notAffiliated is the small line at the bottom of every screen, so nobody takes this for the game's own developers' work.
+const notAffiliated = "Fan-made. Not affiliated with Afterthought LLC, the developers of The Isle."
 
 const helpText = `The Isle Dual Install For Legacy and Evrima
 
@@ -37,7 +40,7 @@ const helpText = `The Isle Dual Install For Legacy and Evrima
   "The Isle Dual Install.exe" --console   the same as questions in this terminal instead of a window
   "The Isle Dual Install.exe" --survey    print what it finds on this PC (read only): Steam's install, Legacy copies, the download folder
 What it does and never does: README.md.
-`
+` + notAffiliated + "\n"
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -87,6 +90,7 @@ func realUI(console bool) ui {
 		}
 	}
 	attachConsole()
+	say(notAffiliated)
 	return newConsoleUI()
 }
 

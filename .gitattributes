@@ -3,3 +3,4 @@
 *.exe binary
 *.syso binary
 *.ico binary
+*.png binary

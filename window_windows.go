@@ -193,12 +193,13 @@ type winUI struct {
 	// window-thread state
 	titleW, bodyW, tickW          uintptr
 	boxW, afterW                  uintptr // the text box and the text under it
+	footW                         uintptr // notAffiliated, at the bottom
 	box                           winRect // the panel around the text box, drawn by paint
 	boxOn                         bool
 	track                         uintptr // the text box's brush
 	btnW                          []uintptr
 	tipW                          uintptr // the mouse-overs of this view's buttons (0 = none)
-	fontTitle, fontBody           uintptr
+	fontTitle, fontBody, fontFoot uintptr
 	fontButton, fontMark, fontSub uintptr // theme_windows.go
 	fontTick                      uintptr
 	page, icon                    uintptr // the page's brush, the skull at the top
@@ -258,6 +259,7 @@ func (u *winUI) thread() {
 		return f
 	}
 	u.fontTitle, u.fontBody = mkFont("Segoe UI", 13, 600), mkFont("Segoe UI", 10, 400)
+	u.fontFoot = mkFont("Segoe UI", 8, 400)
 	bigIcon := u.loadLook(mkFont)
 
 	inst := uintptr(0)
@@ -357,8 +359,11 @@ func wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		}
 		pSetBkMode.Call(wparam, transparent)
 		c := colText
-		if lparam == u.titleW {
+		switch lparam {
+		case u.titleW:
 			c = colTitle
+		case u.footW:
+			c = colMuted
 		}
 		pSetTextColor.Call(wparam, uintptr(c))
 		return u.page
@@ -587,7 +592,7 @@ func focusIndex(v view) int {
 // layout makes the view's controls (the old ones go) and returns the inside height they need and the body's height. bodyMax > 0
 // caps the body: a body taller than that becomes a read-only text box that scrolls, in the body's colours.
 func (u *winUI) layout(v view, bodyMax int32) (height, bodyH int32) {
-	for _, h := range append([]uintptr{u.tipW, u.titleW, u.bodyW, u.tickW, u.boxW, u.afterW}, u.btnW...) {
+	for _, h := range append([]uintptr{u.tipW, u.titleW, u.bodyW, u.tickW, u.boxW, u.afterW, u.footW}, u.btnW...) {
 		if h != 0 {
 			pDestroyWindow.Call(h)
 		}
@@ -701,7 +706,10 @@ func (u *winUI) layout(v view, bodyMax int32) (height, bodyH int32) {
 		}
 		y += bhgt + u.sc(8)
 	}
-	y += u.sc(14)
+	y += u.sc(6)
+	var fh int32
+	u.footW, fh = u.label(notAffiliated, u.fontFoot, margin, y, innerW)
+	y += fh + u.sc(12)
 	if !v.progress {
 		u.addTips(v.hints, innerW)
 	}

@@ -13,7 +13,7 @@ import (
 // The demo: the program's real windows, played on
 // made-up folders in a temporary folder and a pretend Steam. Nothing on the PC is read or changed: no Steam link is opened, nothing
 // is typed or put on the clipboard, and the folders are deleted when the demo closes. Change opens Windows' real folder window, but the
-// folder picked there is only shown: Legacy goes to its stand-in in the temporary folder. The test program plays it, and only it, when its own file name ends in "Demo.exe" (README, For developers); a plain
+// folder picked there is only shown: Legacy goes to its stand-in in the temporary folder. The test program plays it, and only it, when its own file name ends in "Demo.exe" (go test -c -ldflags -H=windowsgui -o "dist/The Isle Dual Install Demo.exe" .); a plain
 // `go test` skips it.
 
 func isDemo() bool { return strings.HasSuffix(strings.ToLower(filepath.Base(os.Args[0])), "demo.exe") }
@@ -82,7 +82,7 @@ func (u *demoUI) Close() {}
 
 func TestDemo(t *testing.T) {
 	if !isDemo() {
-		t.Skip("build the demo to try the program's windows on made-up folders (README, For developers)")
+		t.Skip(`build the demo to try the program's windows on made-up folders: go test -c -ldflags -H=windowsgui -o "dist/The Isle Dual Install Demo.exe" .`)
 	}
 	win := sharedWinUI()
 	defer win.Close()

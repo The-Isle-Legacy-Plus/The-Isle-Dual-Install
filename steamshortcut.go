@@ -304,11 +304,12 @@ func AddSteamShortcut(cfgDir, exe string) (ShortcutResult, error) {
 		return ShortcutResult{}, err
 	}
 	var found, fixed bool
+	id := shortcutAppID(`"`+filepath.Clean(exe)+`"`, steamAppName)
 	res, err := editShortcuts(cfgDir, func(list []vdfKV) ([]vdfKV, bool) {
 		next := 0
 		for i, e := range list {
 			if strings.EqualFold(entryExe(e), filepath.Clean(exe)) {
-				found = true
+				found, id = true, entryID(e)
 				kids := append([]vdfKV{}, e.kids...)
 				has, iconSet := false, false
 				for j, f := range kids {
@@ -344,6 +345,7 @@ func AddSteamShortcut(cfgDir, exe string) (ShortcutResult, error) {
 	if err != nil {
 		return ShortcutResult{}, err
 	}
+	addArt(cfgDir, id)
 	res.Added, res.Existing, res.Fixed = !found, found, fixed
 	return res, nil
 }
@@ -410,19 +412,29 @@ func entryName(e vdfKV) string {
 	return ""
 }
 
-// dropShortcuts removes the entries drop picks and numbers the rest again.
+// entryID is the number the entry's pictures are named after.
+func entryID(e vdfKV) uint32 {
+	for _, f := range e.kids {
+		if f.kind == 2 && f.is("appid") {
+			return f.num
+		}
+	}
+	return 0
+}
+
+// dropShortcuts removes the entries drop picks and our pictures of them, and numbers the rest again.
 func dropShortcuts(cfgDir string, drop func(vdfKV) bool) (ShortcutResult, error) {
-	var removed int
+	var removed []uint32
 	res, err := editShortcuts(cfgDir, func(list []vdfKV) ([]vdfKV, bool) {
 		var keep []vdfKV
 		for _, e := range list {
 			if drop(e) {
-				removed++
+				removed = append(removed, entryID(e))
 				continue
 			}
 			keep = append(keep, e)
 		}
-		if removed == 0 {
+		if len(removed) == 0 {
 			return list, false
 		}
 		for i := range keep {
@@ -430,7 +442,12 @@ func dropShortcuts(cfgDir string, drop func(vdfKV) bool) (ShortcutResult, error)
 		}
 		return keep, true
 	})
-	res.Removed = removed
+	if err == nil {
+		for _, id := range removed {
+			dropArt(cfgDir, id)
+		}
+	}
+	res.Removed = len(removed)
 	return res, err
 }
 

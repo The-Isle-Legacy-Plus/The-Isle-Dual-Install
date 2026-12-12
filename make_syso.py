@@ -60,7 +60,7 @@ def version_info(version: str) -> bytes:
                ("OriginalFilename", "The Isle Dual Install.exe"),
                ("ProductName", "The Isle Dual Install For Legacy and Evrima"),
                ("ProductVersion", version),
-               ("Comments", "Free: Evrima in Steam, Legacy beside it, saves apart. Open source; what it does and never does: README.md.")]
+               ("Comments", "Fan-made. Not affiliated with Afterthought LLC, the developers of The Isle. Free and open source: README.md.")]
     table = _node(f"{LANG_EN_US:04X}{CP_UNICODE:04X}", text=True,
                   children=[_node(k, (v + "\0").encode("utf-16-le"), text=True) for k, v in strings])
     return _node("VS_VERSION_INFO", fixed, children=[
