@@ -2,7 +2,10 @@
 # source and the same Go version (go.mod) give the same bytes, so the SHA-256 printed here can be checked against your own build.
 #
 # Every push and pull request: go vet, go test, the build.
-# A version tag (v1.2.3): the same build, its SHA256SUMS, and the unsigned program as a downloadable artifact.
+# A version tag (v1.2.3): the same build, its SHA256SUMS, and a GitHub release of that tag with the program and its
+# SHA256SUMS attached, so the download is GitHub's own build of the tagged code. "Run workflow" with a tag does the same for a
+# tag that has no release yet; it first checks that the commit it runs on holds the same program code as the tag.
+# GitHub turns spaces in a download's name into dots, so the release names the program The-Isle-Dual-Install.exe (same bytes).
 #
 # Code signing (SignPath Foundation) stays off until the project is accepted and the repository has the variables
 # SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG and the secret SIGNPATH_API_TOKEN.
@@ -17,9 +20,17 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing version tag to publish as a release (e.g. v0.1.0); empty = just build"
+        required: false
+        default: ""
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
 
 jobs:
   build:
@@ -35,6 +46,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: same program code as the tag
+        if: github.ref_type != 'tag' && env.RELEASE_TAG != ''
+        shell: pwsh
+        run: |
+          git diff --quiet "refs/tags/$env:RELEASE_TAG" HEAD -- . ':(exclude).github'
+          if ($LASTEXITCODE -ne 0) { throw "This commit's program code differs from $($env:RELEASE_TAG); run the workflow on the tag itself." }
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -48,12 +66,45 @@ jobs:
         run: ./build.ps1 -Out dist
       - name: upload the unsigned program
         id: upload
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         uses: actions/upload-artifact@v4
         with:
-          name: TheIsleDualInstall-${{ github.ref_name }}-unsigned
+          name: TheIsleDualInstall-${{ env.RELEASE_TAG }}-unsigned
           path: dist/
           if-no-files-found: error
+
+  # shortcut: the release carries the unsigned build; once signing is on, attach the signed program (and its SHA256SUMS) too.
+  release:
+    needs: build
+    if: github.ref_type == 'tag' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TheIsleDualInstall-${{ env.RELEASE_TAG }}-unsigned
+          path: dist
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          mv "The Isle Dual Install.exe" The-Isle-Dual-Install.exe
+          sha256sum The-Isle-Dual-Install.exe > SHA256SUMS
+          hash=$(cut -d' ' -f1 SHA256SUMS)
+          cat > notes.md <<EOF
+          Installs The Isle Legacy in its own folder, with its own Steam entry, next to The Isle Evrima. See the README for what it does and what it never does.
+
+          **SHA-256** of The-Isle-Dual-Install.exe: \`$hash\`
+
+          GitHub built this file from the code at tag $RELEASE_TAG ([the build](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})). To check it yourself, build the same tag with \`build.ps1\` (see the README) and compare the SHA-256. The file name does not change it.
+
+          The program is not code-signed yet, so Windows may say "Windows protected your PC": click **More info**, then **Run anyway**.
+          EOF
+          gh release create "$RELEASE_TAG" The-Isle-Dual-Install.exe SHA256SUMS --verify-tag \
+            --title "The Isle Dual Install ${RELEASE_TAG#v}" --notes-file notes.md
 
   sign:
     needs: build
