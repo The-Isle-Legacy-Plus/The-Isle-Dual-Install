@@ -59,10 +59,8 @@ backups.
 
 ## If Windows warns about this program
 
-Your browser may say the file "isn't commonly downloaded", because it's new. In Edge, click the three dots next to the download, then
-**Keep**, then the small arrow next to **Delete**, then **Keep anyway**.
+Your browser or Windows may warn you because the program is new. Choose **Keep**, or **More info** and then **Run anyway**.
 
-The program is new and not code-signed yet, so Windows may say "Windows protected your PC". Click **More info**, then **Run anyway**.
 Your antivirus may warn you too. For trust and full transparency, this program is open source to ensure it has no malicious content.
 
 To check that your download is the real one, run `Get-FileHash The-Isle-Dual-Install.exe` in PowerShell, in the folder you downloaded it
