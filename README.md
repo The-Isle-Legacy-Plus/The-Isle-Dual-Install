@@ -4,7 +4,7 @@ Free and open source. Play The Isle Evrima and The Isle Legacy without switching
 
 This is a fan-made program. It is not affiliated with or endorsed by Afterthought LLC, the developers of The Isle.
 
-**[Download the latest version](https://github.com/The-Isle-Legacy-Plus/The-Isle-Dual-Install/releases/latest)**
+**[Download the latest version](https://github.com/The-Isle-Legacy-Plus/The-Isle-Dual-Install/releases/latest)** | [All releases](https://github.com/The-Isle-Legacy-Plus/The-Isle-Dual-Install/releases)
 
 - **Steam keeps Evrima:** this way Steam keeps updating Evrima by itself.
 - **Legacy gets a folder of its own:** `steamapps\common\The Isle Legacy`, next to Steam's default folder, or a place you pick.
@@ -58,6 +58,9 @@ backups.
 - **Never starts Evrima or touches any anti-cheat.**
 
 ## If Windows warns about this program
+
+Your browser may say the file "isn't commonly downloaded", because it's new. In Edge, click the three dots next to the download, then
+**Keep**, then the small arrow next to **Delete**, then **Keep anyway**.
 
 The program is new and not code-signed yet, so Windows may say "Windows protected your PC". Click **More info**, then **Run anyway**.
 Your antivirus may warn you too. For trust and full transparency, this program is open source to ensure it has no malicious content.
