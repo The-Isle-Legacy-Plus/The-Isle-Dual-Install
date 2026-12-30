@@ -32,49 +32,47 @@ const lineGap = 27
 var errArt = errors.New("Steam's pictures of The Isle aren't the ones this program knows")
 
 // steamArt makes the pictures from Steam's cache of The Isle's (appcache\librarycache\376210): the logo and the two covers get
-// their line, the background is copied as it is. The keys are the endings of the file names in Steam's grid folder, after the entry's number.
-func steamArt(cache string) (map[string][]byte, error) {
-	out := map[string][]byte{
-		// where Steam puts The Isle's own logo, with room for the extra line
-		".json": []byte(`{"nVersion":1,"logoPosition":{"pinnedPosition":"BottomLeft","nWidthPct":41,"nHeightPct":59}}`),
+// their line, the background is copied as it is. The keys are the endings of the file names in Steam's grid folder, after the entry's
+// number. A picture Steam doesn't have, or one this program doesn't know, is left out; the others are made all the same.
+func steamArt(cache string) map[string][]byte {
+	out := map[string][]byte{}
+	if b, err := findArt(cache, "library_hero.jpg"); err == nil {
+		out["_hero.jpg"] = b
 	}
-	for end, name := range map[string]string{"_logo.png": "logo.png", "p.jpg": "library_600x900.jpg", ".jpg": "header.jpg", "_hero.jpg": "library_hero.jpg"} {
-		b, err := findArt(cache, name)
-		if err != nil {
-			return nil, err
-		}
-		out[end] = b
-	}
-	src, err := png.Decode(bytes.NewReader(out["_logo.png"]))
+	b, _ := findArt(cache, "logo.png")
+	src, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
-		return nil, err
+		return out
 	}
 	logo, err := legacyLogo(src)
 	if err != nil {
-		return nil, err
+		return out
 	}
-	var b bytes.Buffer
-	if err := png.Encode(&b, logo); err != nil {
-		return nil, err
+	var pic bytes.Buffer
+	if png.Encode(&pic, logo) != nil {
+		return out
 	}
-	out["_logo.png"] = b.Bytes()
-	// LEGACY on the covers too: in the library's grid the two games look alike without it
-	for _, end := range []string{"p.jpg", ".jpg"} {
-		pic, err := jpeg.Decode(bytes.NewReader(out[end]))
+	out["_logo.png"] = pic.Bytes()
+	// where Steam puts The Isle's own logo, with room for the extra line
+	out[".json"] = []byte(`{"nVersion":1,"logoPosition":{"pinnedPosition":"BottomLeft","nWidthPct":41,"nHeightPct":59}}`)
+	// LEGACY on the covers too: in the library's grid the two games look alike without it. Steam is giving the covers new names, game
+	// by game (The Isle's wide one in December 2026).
+	for end, names := range map[string][]string{"p.jpg": {"library_capsule.jpg", "library_600x900.jpg"}, ".jpg": {"library_header.jpg", "header.jpg"}} {
+		b, _ := findArt(cache, names...)
+		src, err := jpeg.Decode(bytes.NewReader(b))
 		if err != nil {
-			return nil, err
+			continue
 		}
-		pic, err = legacyCover(pic, logo)
+		cover, err := legacyCover(src, logo)
 		if err != nil {
-			return nil, err
+			continue
 		}
-		var b bytes.Buffer
-		if err := jpeg.Encode(&b, pic, &jpeg.Options{Quality: 95}); err != nil {
-			return nil, err
+		var pic bytes.Buffer
+		if jpeg.Encode(&pic, cover, &jpeg.Options{Quality: 95}) == nil {
+			out[end] = pic.Bytes()
 		}
-		out[end] = b.Bytes()
 	}
-	return out, nil
+	return out
 }
 
 // legacyCover writes LEGACY under THE ISLE in a cover, as in the logo. The picture moves up by that line, and its own dark ground
@@ -143,8 +141,8 @@ func artPlace(cfgDir string) (grid, cache string) {
 // wrong here leaves the entry without them and stops nothing.
 func addArt(cfgDir string, id uint32) {
 	grid, cache := artPlace(cfgDir)
-	made, err := steamArt(cache)
-	if id == 0 || err != nil || os.MkdirAll(grid, 0o755) != nil {
+	made := steamArt(cache)
+	if id == 0 || len(made) == 0 || os.MkdirAll(grid, 0o755) != nil {
 		return
 	}
 	name := filepath.Join(grid, strconv.FormatUint(uint64(id), 10))
@@ -158,7 +156,7 @@ func addArt(cfgDir string, id uint32) {
 				os.WriteFile(name+end, b, 0o644)
 			}
 		}
-		if kind == "_logo" { // where our logo stands on the page
+		if kind == "_logo" && made[".json"] != nil { // where our logo stands on the page
 			os.WriteFile(name+".json", made[".json"], 0o644)
 		}
 	}
@@ -167,11 +165,10 @@ func addArt(cfgDir string, id uint32) {
 // dropArt removes the pictures of an entry that is gone, only those that are still exactly what addArt makes.
 func dropArt(cfgDir string, id uint32) {
 	grid, cache := artPlace(cfgDir)
-	made, err := steamArt(cache)
-	if id == 0 || err != nil {
+	if id == 0 {
 		return
 	}
-	for end, b := range made {
+	for end, b := range steamArt(cache) {
 		path := filepath.Join(grid, strconv.FormatUint(uint64(id), 10)+end)
 		if have, err := os.ReadFile(path); err == nil && bytes.Equal(have, b) {
 			os.Remove(path)
@@ -179,24 +176,23 @@ func dropArt(cfgDir string, id uint32) {
 	}
 }
 
-// findArt reads one of Steam's cached pictures: newer Steams keep each in a folder of its own below the game's.
-func findArt(cache, name string) (b []byte, err error) {
-	err = filepath.WalkDir(cache, func(p string, e fs.DirEntry, werr error) error {
-		if werr != nil {
-			return werr
-		}
-		if !e.IsDir() && e.Name() == name {
-			if b, werr = os.ReadFile(p); werr != nil {
-				return werr
+// findArt reads one of Steam's cached pictures, by the first of its names that is there: newer Steams keep each in a folder of its own
+// below the game's.
+func findArt(cache string, names ...string) ([]byte, error) {
+	for _, name := range names {
+		var path string
+		filepath.WalkDir(cache, func(p string, e fs.DirEntry, err error) error {
+			if err == nil && !e.IsDir() && e.Name() == name {
+				path = p
+				return fs.SkipAll
 			}
-			return fs.SkipAll
+			return err
+		})
+		if path != "" {
+			return os.ReadFile(path)
 		}
-		return nil
-	})
-	if err == nil && b == nil {
-		err = os.ErrNotExist
 	}
-	return b, err
+	return nil, os.ErrNotExist
 }
 
 // legacyLogo is The Isle's logo with a second line, LEGACY, as high and as wide as THE ISLE; twice the size, for sharp letters.

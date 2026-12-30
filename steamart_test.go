@@ -7,8 +7,10 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"image/png"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -124,21 +126,42 @@ func TestSteamEntryGetsItsPictures(t *testing.T) {
 	}
 }
 
-// Other pictures than the ones this program knows (The Isle may get new ones): none are made, nothing stops.
-func TestUnknownSteamPicturesAreLeftAlone(t *testing.T) {
-	for _, name := range []string{"logo.png", "header.jpg"} {
+// Pictures Steam doesn't have or this program doesn't know (The Isle may get new ones), and Steam's newer names for the covers: only
+// what can't be made is left out. In December 2026 a renamed wide cover cost players all five.
+func TestOnePictureLessLeavesTheOthers(t *testing.T) {
+	all := ".jpg .json _hero.jpg _logo.png p.jpg"
+	for name, c := range map[string]struct{ file, to, want string }{ // to: the file's new name, "" = deleted, "other" = another picture in it
+		"all there":          {"logo.png", "logo.png", all},
+		"wide cover renamed": {"header.jpg", "library_header.jpg", all},
+		"cover renamed":      {"0a1b2c/library_600x900.jpg", "library_capsule.jpg", all},
+		"no wide cover":      {"header.jpg", "", ".json _hero.jpg _logo.png p.jpg"},
+		"other wide cover":   {"header.jpg", "other", ".json _hero.jpg _logo.png p.jpg"},
+		"no background":      {"library_hero.jpg", "", ".jpg .json _logo.png p.jpg"},
+		"no logo":            {"logo.png", "", "_hero.jpg"},
+		"other logo":         {"logo.png", "other", "_hero.jpg"},
+	} {
 		cache := t.TempDir()
 		fakeArt(t, cache)
-		var b bytes.Buffer
-		plain := image.NewGray(image.Rect(0, 0, 460, 215))
-		if name == "logo.png" {
-			png.Encode(&b, plain)
-		} else {
-			jpeg.Encode(&b, plain, nil)
+		file := filepath.Join(cache, filepath.FromSlash(c.file))
+		switch c.to {
+		case "":
+			os.Remove(file)
+		case "other":
+			var b bytes.Buffer
+			plain := image.NewGray(image.Rect(0, 0, 460, 215))
+			if c.file == "logo.png" {
+				png.Encode(&b, plain)
+			} else {
+				jpeg.Encode(&b, plain, nil)
+			}
+			writeFile(t, file, b.Bytes())
+		default:
+			if err := os.Rename(file, filepath.Join(cache, c.to)); err != nil {
+				t.Fatal(err)
+			}
 		}
-		writeFile(t, filepath.Join(cache, name), b.Bytes())
-		if _, err := steamArt(cache); err != errArt {
-			t.Errorf("%s: %v", name, err)
+		if got := strings.Join(slices.Sorted(maps.Keys(steamArt(cache))), " "); got != c.want {
+			t.Errorf("%s: made %q, want %q", name, got, c.want)
 		}
 	}
 }

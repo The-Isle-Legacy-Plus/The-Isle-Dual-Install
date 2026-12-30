@@ -102,6 +102,37 @@ func TestReplaceCopyKeepsTheSetupError(t *testing.T) {
 	}
 }
 
+// TestReplaceCopyNeverDeletesAModItCouldNotMove: a mod that can't go over (here the fresh game has a file where the player has a mods
+// folder) stays in the old copy, which is not deleted, and the error names the place. The next look at Legacy says so again, and another
+// Reinstall is refused before it downloads anything.
+func TestReplaceCopyNeverDeletesAModItCouldNotMove(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	copyRoot := filepath.Join(l, "steamapps", "common", copyName)
+	legacyTree(t, copyRoot)
+	stage := stagingDir(l)
+	legacyTree(t, stage)
+	os.RemoveAll(filepath.Join(stage, filepath.FromSlash(modsRel)))
+	writeFiles(t, stage, map[string]string{modsRel: "a file"})
+	n, _ := treeBytes(stage)
+	defer func(b int64) { legacyBytes = b }(legacyBytes)
+	legacyBytes = n
+	_, err := ReplaceCopy(context.Background(), surveyLibs([]string{l}), copyRoot, "", InstallPlan{Bytes: n})
+	old := copyRoot + ".old"
+	if err == nil || !strings.Contains(err.Error(), "still in "+old) || !fileExists(filepath.Join(old, filepath.FromSlash(modsRel), "Quick_Connect_P.pak")) {
+		t.Fatalf("the mod is gone, or the error doesn't say where it is: %v", err)
+	}
+	u := &fakeUI{answer: pick(nil)}
+	d := setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "")
+	d.depot = func() error { t.Error("Legacy was downloaded for a Reinstall that can't finish"); return nil }
+	Setup(d)
+	if text := asked(u, "Legacy Is Installed").Text; !strings.Contains(text, "older Legacy in "+old) {
+		t.Errorf("the ready screen doesn't mention the old copy:\n%s", text)
+	}
+	if said, _ := d.downloadAgain(copyRoot); !strings.Contains(said, old+" is in the way") {
+		t.Errorf("another Reinstall: %q", said)
+	}
+}
+
 // TestFreeSpaceOnResumeCountsWhatIsLeft: a resumed copy needs room only for the files still to copy.
 func TestFreeSpaceOnResumeCountsWhatIsLeft(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "The Isle")

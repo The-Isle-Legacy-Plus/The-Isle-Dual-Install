@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -34,7 +35,8 @@ func fileExists(p string) bool {
 }
 
 // isLegacyBuild says whether the files in root are the Legacy build of the game: a game program, a Paks folder with at
-// least one .pak, no anti-cheat folder and no IoStore containers (.utoc/.ucas: the Evrima build). It reads the files, not
+// least one .pak, no anti-cheat folder and no IoStore containers (.utoc/.ucas: the Evrima build). Containers beside Legacy's own main
+// file are Evrima mods the player put there, unless Evrima's global one is among them. It reads the files, not
 // Steam's record, because for a moment after a branch switch the two can disagree.
 func isLegacyBuild(root string) bool {
 	if checkGameRoot(root) != nil || antiCheat(root) != "" {
@@ -47,26 +49,36 @@ func isLegacyBuild(root string) bool {
 	if err != nil {
 		return false
 	}
-	sawPak := false
+	sawPak, sawMain, containers := false, false, false
 	for _, e := range ents {
 		if e.IsDir() {
 			continue
 		}
-		switch strings.ToLower(filepath.Ext(e.Name())) {
+		switch name := strings.ToLower(e.Name()); filepath.Ext(name) {
 		case ".utoc", ".ucas":
-			return false
+			if strings.HasPrefix(name, "global.") {
+				return false
+			}
+			containers = true
 		case ".pak":
 			sawPak = true
+			sawMain = sawMain || strings.EqualFold(name, mainPak)
 		}
 	}
-	return sawPak
+	return sawPak && (sawMain || !containers)
 }
+
+// The bits of StateFlags in Steam's record: the game is installed, and Steam is working on an update right now.
+const (
+	stateInstalled = 4
+	stateUpdating  = 256 | 1024
+)
 
 // steamInstall is Steam's own install of the game, as Steam's install record says.
 type steamInstall struct {
 	Root     string
 	Branch   string // "public" is the default branch (Legacy)
-	Complete bool   // Steam's record says fully installed
+	Complete bool   // Steam's record says fully installed (Evrima also with an update waiting: Steam may never start that by itself)
 	Legacy   bool   // the files in Root are the Legacy build
 	Build    string // Steam's build id of what it installed
 }
@@ -98,6 +110,9 @@ func surveyLibs(libs []string, extra ...string) Survey {
 				// only Evrima's mods were left there.
 				if fi, err := os.Stat(root); err == nil && fi.IsDir() && (m.StateFlags != "4" || gameProgram(root) != "") {
 					s.Steam = &steamInstall{Root: root, Branch: m.Branch, Complete: m.StateFlags == "4", Legacy: isLegacyBuild(root), Build: m.BuildID}
+					if flags, _ := strconv.Atoi(m.StateFlags); flags&stateInstalled != 0 && flags&stateUpdating == 0 && s.Steam.version() == "Evrima" {
+						s.Steam.Complete = true
+					}
 				}
 			}
 		}

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"go/parser"
 	"go/token"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,12 +51,30 @@ func writeFiles(t *testing.T, root string, files map[string]string) {
 	}
 }
 
-// legacyTree writes a small Legacy game: the launcher, the game program, a pak and a mod in ~mods.
+// The made-up game's main file and .sig stand in for the real ones.
+var (
+	fakePak = strings.Repeat("g", 3000-len(pakBytes(9))) + pakBytes(9)
+	fakeSig = useMainPak([]byte(fakePak))
+)
+
+// useMainPak makes pak the main game file the program knows, and returns its .sig: a head and a checksum for each 64 KB.
+func useMainPak(pak []byte) string {
+	sig := []byte("head")
+	for i := 0; i < len(pak); i += 64 << 10 {
+		sig = binary.LittleEndian.AppendUint32(sig, crc32.ChecksumIEEE(pak[i:min(i+64<<10, len(pak))]))
+	}
+	h := sha256.Sum256(sig)
+	mainPakBytes, mainSigSHA = int64(len(pak)), hex.EncodeToString(h[:])
+	return string(sig)
+}
+
+// legacyTree writes a small Legacy game: the launcher, the game program, the main pak with its .sig and a mod in ~mods.
 func legacyTree(t *testing.T, root string) {
 	writeFiles(t, root, map[string]string{
 		"TheIsle.exe": "launcher",
 		"TheIsle/Binaries/Win64/TheIsleClient-Win64-Shipping.exe": "game program",
-		"TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak":      strings.Repeat("g", 3000),
+		"TheIsle/Content/Paks/TheIsle-WindowsClient.pak":          fakePak,
+		"TheIsle/Content/Paks/TheIsle-WindowsClient.sig":          fakeSig,
 		"TheIsle/Content/Paks/~mods/Quick_Connect_P.pak":          "a player's mod",
 		"Engine/Binaries/ThirdParty/x.dll":                        "dll",
 	})
@@ -270,7 +291,7 @@ func TestEvrimaModsStayWithSteam(t *testing.T) {
 		if names, _ := ModFiles(root); len(names) != 4 { // Quick_Connect_P.pak (legacyTree), Legacy_P.pak, Legacy_P.sig, notes.txt
 			t.Fatalf("Legacy mods = %v", names)
 		}
-		if names := EvrimaMods(root); len(names) != 5 {
+		if names, _ := evrimaMods(root); len(names) != 5 {
 			t.Fatalf("Evrima mods = %v", names)
 		}
 		u := &fakeUI{}
@@ -385,7 +406,7 @@ func TestSteamEntryStartsTheCopyWithItsOwnSaved(t *testing.T) {
 	}
 	e := list[1]
 	if entryExe(e) != exe || entryField(e, "AppName") != "The Isle Legacy" || entryField(e, "LaunchOptions") != savedFlag ||
-		entryField(e, "StartDir") != `"`+filepath.Dir(exe)+`"` || e.key != "1" {
+		entryField(e, "StartDir") != filepath.Dir(exe)+string(filepath.Separator) || e.key != "1" {
 		t.Fatalf("entry: exe %q name %q options %q start %q key %s", entryExe(e), entryField(e, "AppName"), entryField(e, "LaunchOptions"), entryField(e, "StartDir"), e.key)
 	}
 	if res, err := AddSteamShortcut(cfg, exe); err != nil || !res.Existing {
@@ -460,7 +481,7 @@ func (u *fakeUI) Progress(title, line string, done, total int64) bool {
 		u.waits = map[string]int{}
 	}
 	u.waits[title]++
-	return (u.cancel != "" && title == u.cancel) || u.waits[title] > 5000
+	return (u.cancel != "" && title == u.cancel) || u.waits[title] > 1000
 }
 func (u *fakeUI) Close() {}
 
@@ -738,6 +759,38 @@ func TestDownloadThatDoesNotBeginIsPastedByHand(t *testing.T) {
 	}
 }
 
+// TestLostCommandIsGivenAgain: a Steam that is still starting may drop the download command. The program gives it once more after a
+// minute, and only then; the player is not asked for anything. A download that began is not started twice.
+func TestLostCommandIsGivenAgain(t *testing.T) {
+	for _, lost := range []int{0, 1} {
+		l, _ := lib(t, "evrima", true)
+		sample := t.TempDir()
+		legacyTree(t, sample)
+		defer func(b int64) { legacyBytes = b }(legacyBytes)
+		legacyBytes, _ = treeBytes(sample)
+		fu := &fakeUI{answer: pick(nil)}
+		d := setupFor(t, l, fu, false, steamCfg(t, "1"), t.TempDir(), "")
+		d.clip = func(string) error { t.Error("the player was asked to paste"); return nil }
+		note := filepath.Join(filepath.Dir(stagingDir(l)), "state_376210_376212.patch")
+		told := 0
+		d.depot = func() error {
+			if told++; told > lost { // Steam's note is there from the start of a download until it is done
+				writeFiles(t, filepath.Dir(note), map[string]string{filepath.Base(note): "x"})
+			}
+			return nil
+		}
+		d.ui = hookUI{fu, func(title string) {
+			if title == "Downloading Legacy" && fu.waits[title] == againLooks+10 && fileExists(note) {
+				legacyTree(t, stagingDir(l))
+				os.Remove(note)
+			}
+		}}
+		if _, ok := d.downloadLegacy(); !ok || told != lost+1 {
+			t.Fatalf("%d commands lost: downloaded %v, Steam was told %d times; screens %s", lost, ok, told, fu.titles())
+		}
+	}
+}
+
 // TestCutOffDownloadCountsAsBegun: Steam picks up a download that was cut off; for a while only its own note beside the folder
 // changes, and the player must not be told to start it by hand. At the end the files have their whole size before Steam is done
 // with them: the download counts as finished once Steam deletes the note.
@@ -976,10 +1029,15 @@ func TestThePlayersOwnLegacyStaysWhereItIs(t *testing.T) {
 	}
 	d.survey = func(...string) Survey { return surveyLibs([]string{l}, own) } // Setup does this from the folder it wrote down
 	d.depot = func() error { t.Error("Legacy was downloaded for a folder it cannot be replaced in"); return nil }
-	if got := d.downloadAgain(own); !strings.Contains(got, "Photos") {
+	if got, _ := d.downloadAgain(own); !strings.Contains(got, "Photos") {
 		t.Fatalf("Reinstall on it: %q", got)
 	}
-	os.RemoveAll(filepath.Join(own, "Photos"))
+	os.Rename(filepath.Join(own, "Photos", "me.jpg"), filepath.Join(own, "me.jpg")) // a loose file counts too
+	os.Remove(filepath.Join(own, "Photos"))
+	if err := checkRemovable(d.survey(own), own, ""); err == nil || !strings.Contains(err.Error(), "me.jpg") {
+		t.Fatalf("a loose file of the player's in the folder: %v", err)
+	}
+	os.Remove(filepath.Join(own, "me.jpg"))
 	if err := checkRemovable(d.survey(own), own, ""); err != nil {
 		t.Fatalf("only Legacy in the folder: %v", err)
 	}
@@ -1038,7 +1096,7 @@ func TestDownloadAgainFromTheRepairScreen(t *testing.T) {
 	l, steamRoot := lib(t, "evrima", true)
 	copyRoot := filepath.Join(l, "steamapps", "common", copyName)
 	legacyTree(t, copyRoot)
-	pak := filepath.Join(copyRoot, filepath.FromSlash("TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak"))
+	pak := filepath.Join(copyRoot, filepath.FromSlash("TheIsle/Content/Paks/TheIsle-WindowsClient.pak"))
 	writeFile(t, pak, []byte("broken"))
 	fresh := func(dir string) { // Steam's download: the game without a mods folder
 		legacyTree(t, dir)
@@ -1139,7 +1197,12 @@ func TestReplaceCopyKeepsModsAndNeverTakesSteamsFolder(t *testing.T) {
 	l, steamRoot := lib(t, "evrima", true)
 	copyRoot := filepath.Join(l, "steamapps", "common", copyName)
 	legacyTree(t, copyRoot)
-	writeFiles(t, copyRoot, map[string]string{"TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak": "broken", "TheIsle/Content/Paks/~mods/Mine_P.pak": "my mod"})
+	kept := map[string]string{"~mods/Mine_P.pak": "my mod", "Skin_P.pak": "a skin", "Skin_P.sig": "its sig", "Skins/Deep_P.pak": "a skin in a folder",
+		"../../Binaries/Win64/dxgi.dll": "ReShade", "../../../DisabledPaks/Off_P.pak": "put aside", "../../../notes.txt": "a note"}
+	writeFiles(t, copyRoot, map[string]string{paksRel + "/" + mainPak: "broken", paksRel + "/" + mainSig: "wrong"})
+	for rel, text := range kept {
+		writeFiles(t, copyRoot, map[string]string{paksRel + "/" + rel: text})
+	}
 	stage := stagingDir(l)
 	legacyTree(t, stage)
 	os.RemoveAll(filepath.Join(stage, filepath.FromSlash(modsRel))) // Steam's download has no mods folder
@@ -1157,10 +1220,15 @@ func TestReplaceCopyKeepsModsAndNeverTakesSteamsFolder(t *testing.T) {
 	if err != nil || !res.Moved {
 		t.Fatalf("%v %+v", err, res)
 	}
-	pak, _ := os.ReadFile(filepath.Join(copyRoot, filepath.FromSlash("TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak")))
-	mod, _ := os.ReadFile(filepath.Join(copyRoot, filepath.FromSlash(modsRel+"/Mine_P.pak")))
-	if len(pak) != 3000 || string(mod) != "my mod" || !fileExists(filepath.Join(filepath.Dir(gameExe(copyRoot)), appIDFile)) {
-		t.Fatalf("the fresh game, the mods or the Steam file is not in place: pak %d bytes, mod %q", len(pak), mod)
+	pak, _ := os.ReadFile(filepath.Join(copyRoot, filepath.FromSlash("TheIsle/Content/Paks/TheIsle-WindowsClient.pak")))
+	sig, _ := os.ReadFile(filepath.Join(copyRoot, filepath.FromSlash(paksRel+"/"+mainSig)))
+	if len(pak) != 3000 || string(sig) != fakeSig || !fileExists(filepath.Join(filepath.Dir(gameExe(copyRoot)), appIDFile)) {
+		t.Fatalf("the fresh game or the Steam file is not in place: pak %d bytes, .sig %q", len(pak), sig)
+	}
+	for rel, text := range kept {
+		if mod, _ := os.ReadFile(filepath.Join(copyRoot, filepath.FromSlash(paksRel+"/"+rel))); string(mod) != text {
+			t.Errorf("the mod %s was not kept: %q", rel, mod)
+		}
 	}
 	for _, gone := range []string{stage, copyRoot + ".old"} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {

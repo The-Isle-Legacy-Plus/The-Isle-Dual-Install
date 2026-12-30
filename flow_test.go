@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -127,7 +128,7 @@ func TestDownloadDoneNotEarly(t *testing.T) {
 	legacyBytes, _ = treeBytes(sample)
 	writeFiles(t, stagingDir(other), map[string]string{"junk.bin": strings.Repeat("j", int(legacyBytes))})
 	fu := &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
-	pak := filepath.Join(stagingDir(l), filepath.FromSlash("TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak"))
+	pak := filepath.Join(stagingDir(l), filepath.FromSlash("TheIsle/Content/Paks/TheIsle-WindowsClient.pak"))
 	u := hookUI{fu, func(title string) {
 		if title != "Downloading Legacy" {
 			return
@@ -209,7 +210,7 @@ func TestFailedDeleteEndsOnTheError(t *testing.T) {
 	l, _ := lib(t, "evrima", true)
 	copyRoot := filepath.Join(l, "steamapps", "common", copyName)
 	legacyTree(t, copyRoot)
-	f, err := os.Open(filepath.Join(copyRoot, filepath.FromSlash("TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak"))) // a file in use
+	f, err := os.Open(filepath.Join(copyRoot, filepath.FromSlash("TheIsle/Content/Paks/TheIsle-WindowsClient.pak"))) // a file in use
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +236,7 @@ func TestReplacedText(t *testing.T) {
 		{InstallResult{Moved: true, Arrived: true}, errors.New("the fresh Legacy is in place, but your mods couldn't be moved"), "The fresh Legacy is in place", "wasn't replaced"},
 		// copied, not moved: the fresh game is in place all the same, and the download is still on the disk
 		{InstallResult{Arrived: true, Leftover: `D:\depot`}, errors.New("the fresh Legacy is in place, but your mods couldn't be moved"), "moved. The Legacy download (about 22 GB) is still in:\n  D:\\depot", "wasn't replaced"},
-		{InstallResult{}, errors.New("disk full"), "Legacy wasn't replaced: disk full", "fresh copy"},
+		{InstallResult{}, errors.New("disk full"), "Legacy wasn't replaced: disk full.", "fresh copy"},
 		{InstallResult{OldCopy: `D:\L.old`}, fmt.Errorf("%w; your old Legacy is in D:\\L.old", context.Canceled), "You cancelled, but your old Legacy couldn't be put back. It's in D:\\L.old.", "context"},
 		{InstallResult{Moved: true, Arrived: true}, nil, "replaced with a fresh copy", "wasn't"},
 	} {
@@ -339,11 +340,152 @@ func TestRepairLabelsAFolderThatIsNotLegacy(t *testing.T) {
 	l, _ := lib(t, "evrima", true)
 	root := filepath.Join(l, "steamapps", "common", copyName)
 	legacyTree(t, root)
-	os.Remove(filepath.Join(root, filepath.FromSlash("TheIsle/Content/Paks/pakchunk0-WindowsNoEditor.pak")))
+	os.Remove(filepath.Join(root, filepath.FromSlash("TheIsle/Content/Paks/TheIsle-WindowsClient.pak")))
 	u := &fakeUI{answer: pick(nil)}
 	setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "").repair(root)
 	if r := asked(u, "Repair The Isle Legacy").Text; !strings.Contains(r, "Game files: couldn't be checked") || strings.Contains(r, "couldn't be written") {
 		t.Fatalf("the repair screen:\n%s", r)
+	}
+}
+
+// TestRepairChecksTheMainGameFile: the game stops with "Failed to open descriptor file" when its main pak or that pak's .sig is not
+// the real one. Repair names the file, puts the .sig back from a mod's copy, and touches nothing else.
+func TestRepairChecksTheMainGameFile(t *testing.T) {
+	const paks, modSig = "TheIsle/Content/Paks/", modsRel + "/sub/Mod_P.sig"
+	whole := strings.Repeat("g", 3000)
+	for name, c := range map[string]struct {
+		files map[string]string // written over the game; "" = deleted
+		want  string            // on the Repair screen
+		sig   string            // the main .sig afterwards
+	}{
+		"all fine":                 {nil, "Nothing needed fixing.", fakeSig},
+		"sig gone, a mod has it":   {map[string]string{paks + mainSig: "", modSig: fakeSig}, "It's fixed now.", fakeSig},
+		"sig wrong, a mod has it":  {map[string]string{paks + mainSig: "other", modSig: fakeSig}, "It's fixed now.", fakeSig},
+		"sig gone, no copy":        {map[string]string{paks + mainSig: "", modSig: "other"}, mainSig + " is missing or damaged", ""},
+		"pak gone":                 {map[string]string{paks + mainPak: "", paks + "Mod_P.pak": pakBytes(9)}, mainPak + " is missing", fakeSig},
+		"pak cut off":              {map[string]string{paks + mainPak: whole[:100]}, mainPak + " is damaged or incomplete", fakeSig},
+		"pak whole size, not done": {map[string]string{paks + mainPak: whole}, mainPak + " is damaged or incomplete", fakeSig},
+		"another game file's pak":  {map[string]string{paks + mainPak: pakBytes(9)}, mainPak + " is damaged or incomplete", fakeSig},
+		"pak damaged inside":       {map[string]string{paks + mainPak: "x" + fakePak[1:]}, mainPak + " is damaged. Reinstall", fakeSig},
+		"damaged, sig from a mod":  {map[string]string{paks + mainPak: "x" + fakePak[1:], paks + mainSig: "", modSig: fakeSig}, "It's fixed now.\n" + mainPak + " is damaged. Reinstall", fakeSig},
+		"Evrima mods, the pak":     {map[string]string{paks + "New_P.pak": pakBytes(11), paks + "New_P.sig": "s"}, "Evrima mods in it: New_P.pak, New_P.sig. Take them out", fakeSig},
+		"Evrima mods, containers":  {map[string]string{paks + "Io_P.utoc": "io", paks + "Io_P.ucas": "io", modsRel + "/Old_P.pak": pakBytes(11), modsRel + "/b_P.pak": pakBytes(11)}, "and 1 more", fakeSig},
+		"pak bad, sig stays as is": {map[string]string{paks + mainPak: whole, paks + mainSig: "other", modSig: fakeSig}, mainPak + " is damaged", "other"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, _ := lib(t, "evrima", true)
+			root, cfg := filepath.Join(l, "steamapps", "common", copyName), steamCfg(t, "1")
+			legacyTree(t, root)
+			setupFor(t, l, &fakeUI{answer: pick(nil)}, true, cfg, t.TempDir(), "").repair(root) // the entry and steam_appid.txt are in
+			for rel, body := range c.files {
+				if body == "" {
+					os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
+				} else {
+					writeFiles(t, root, map[string]string{rel: body})
+				}
+			}
+			u := &fakeUI{answer: pick(nil)}
+			setupFor(t, l, u, true, cfg, t.TempDir(), "").repair(root)
+			r := asked(u, "Repair The Isle Legacy").Text
+			if !strings.Contains(r, c.want) || (c.files != nil && strings.Contains(r, "Nothing needed fixing.")) {
+				t.Errorf("the repair screen does not say %q:\n%s", c.want, r)
+			}
+			if b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(paks+mainSig))); string(b) != c.sig {
+				t.Errorf("the main .sig is %q, want %q", b, c.sig)
+			}
+		})
+	}
+}
+
+// TestScanMainPak: a wrong byte anywhere in the main game file is found, a whole one is not accused, and Cancel goes back.
+func TestScanMainPak(t *testing.T) {
+	defer func(n int64, h string) { mainPakBytes, mainSigSHA = n, h }(mainPakBytes, mainSigSHA)
+	pak := []byte(strings.Repeat("The Isle", 300_000)) // 2.4 MB: two whole reads and a part, the last piece cut short
+	sig, root := useMainPak(pak), t.TempDir()
+	scan := func(at int) error {
+		b := slices.Clone(pak)
+		if at >= 0 {
+			b[at]++
+		}
+		writeFiles(t, root, map[string]string{paksRel + "/" + mainPak: string(b), paksRel + "/" + mainSig: sig})
+		return scanMainPak(context.Background(), root, func(int64, int64, string) {})
+	}
+	if err := scan(-1); err != nil {
+		t.Errorf("a whole file: %v", err)
+	}
+	for _, at := range []int{0, 65535, 65536, 1<<20 - 1, 1 << 20, 2_000_000, len(pak) - 1} {
+		if err := scan(at); err != errPakDamaged {
+			t.Errorf("byte %d is wrong, the scan said: %v", at, err)
+		}
+	}
+}
+
+// TestRepairCancelledWhileChecking: Cancel on the long check still leads to the Repair screen and its two bigger fixes; nothing is
+// called fine.
+func TestRepairCancelledWhileChecking(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	root := filepath.Join(l, "steamapps", "common", copyName)
+	legacyTree(t, root)
+	u := &fakeUI{answer: pick(nil), cancel: "Checking Legacy"}
+	if r := setupFor(t, l, u, true, steamCfg(t, "1"), t.TempDir(), "").repair(root); r != "" || strings.Contains(asked(u, "Repair The Isle Legacy").Text, "Nothing needed") {
+		t.Fatalf("after Cancel: %q, screens %s", r, u.titles())
+	}
+}
+
+// TestLeftoverLegacyIsNotCalledInstalled: a Legacy folder without its main game file (its programs and a mod are left) is not put into
+// Steam, which would only restart Steam. The program says what is wrong; Reinstall downloads the game, mods kept, and goes on as usual.
+func TestLeftoverLegacyIsNotCalledInstalled(t *testing.T) {
+	for _, reinstall := range []bool{false, true} {
+		l, _ := lib(t, "evrima", true)
+		root, sample := filepath.Join(l, "steamapps", "common", copyName), t.TempDir()
+		legacyTree(t, sample)
+		os.RemoveAll(filepath.Join(sample, filepath.FromSlash(modsRel)))
+		defer func(b int64) { legacyBytes = b }(legacyBytes)
+		legacyBytes, _ = treeBytes(sample)
+		legacyTree(t, root)
+		os.Remove(filepath.Join(root, filepath.FromSlash(paksRel+"/"+mainPak)))
+		writeFiles(t, root, map[string]string{paksRel + "/Skin_P.pak": "a skin"})
+		answers, downloads := map[string]int{"Legacy Can't Start": 2, "Reinstall Legacy": 0}, 0
+		if reinstall {
+			answers["Legacy Can't Start"] = 0
+		}
+		cfg, u := steamCfg(t, "1"), &fakeUI{answer: pick(answers)}
+		d := setupFor(t, l, u, false, cfg, t.TempDir(), "")
+		d.depot = func() error {
+			downloads++
+			stage := stagingDir(l)
+			legacyTree(t, stage)
+			return os.RemoveAll(filepath.Join(stage, filepath.FromSlash(modsRel)))
+		}
+		done := Setup(d)
+		if text := asked(u, "Legacy Can't Start").Text; !strings.Contains(text, mainPak+" is missing") {
+			t.Fatalf("the screen does not say what is wrong: %q (%s)", text, u.titles())
+		}
+		_, broken := checkMainPak(root)
+		if done != reinstall || broken == reinstall || (downloads == 1) != reinstall || inSteamLibrary(cfg, gameExe(root)) != reinstall {
+			t.Errorf("reinstall %v: done %v, still broken %v, downloads %d, in Steam %v; %s", reinstall, done, broken, downloads, inSteamLibrary(cfg, gameExe(root)), u.titles())
+		}
+		if said := strings.Contains(u.asked[len(u.asked)-1].Text, "replaced with a fresh copy"); said != reinstall {
+			t.Errorf("reinstall %v, and the last screen says so: %v", reinstall, said)
+		}
+		if !fileExists(filepath.Join(root, filepath.FromSlash(paksRel+"/Skin_P.pak"))) {
+			t.Errorf("reinstall %v: the mod is gone", reinstall)
+		}
+	}
+}
+
+// TestMissingSigIsFixedAndSaid: opening the program puts the main .sig back from a mod's copy, and the ready screen says so.
+func TestMissingSigIsFixedAndSaid(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	root := filepath.Join(l, "steamapps", "common", copyName)
+	legacyTree(t, root)
+	sig := filepath.Join(root, filepath.FromSlash(paksRel+"/"+mainSig))
+	os.Remove(sig)
+	writeFiles(t, root, map[string]string{paksRel + "/Skin_P.sig": fakeSig})
+	u := &fakeUI{answer: pick(nil)}
+	Setup(setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), ""))
+	if text := asked(u, "Legacy Is Installed").Text; !fileExists(sig) || !strings.Contains(text, "It's fixed now.") {
+		t.Fatalf("fixed %v, said:\n%s", fileExists(sig), text)
 	}
 }
 
@@ -355,8 +497,14 @@ func TestCheckRemovable(t *testing.T) {
 	notLegacy := filepath.Join(t.TempDir(), copyName)
 	writeFiles(t, notLegacy, map[string]string{"photo.jpg": "x"})
 	_, recorded := lib(t, "public", false) // a Legacy folder with Steam's install record, in another library
+	// folders the player named
+	steamFiles, mixed := filepath.Join(t.TempDir(), "Old Isle"), filepath.Join(t.TempDir(), "Old Isle")
+	legacyTree(t, steamFiles)
+	writeFiles(t, steamFiles, map[string]string{"runasadmin.vdf": "x", "installscript.vdf": "x"})
+	legacyTree(t, mixed)
+	writeFiles(t, mixed, map[string]string{"runasadmin.vdf": "x", "photo.jpg": "x"})
 	s := surveyLibs([]string{l})
-	s.Copies = append(s.Copies, notLegacy, recorded)
+	s.Copies = append(s.Copies, notLegacy, recorded, steamFiles, mixed)
 	for _, c := range []struct {
 		name, root, self, want string
 	}{
@@ -365,6 +513,8 @@ func TestCheckRemovable(t *testing.T) {
 		{"Steam's own install", steamRoot, "", "not one of the Legacy copies"},
 		{"not the Legacy build", notLegacy, "", "not the Legacy build"},
 		{"Steam's record", recorded, "", "Steam has an install record"},
+		{"the player's folder, with Steam's own files", steamFiles, "", ""},
+		{"the player's folder, with a file of theirs", mixed, "", "other things in it too (photo.jpg)"},
 		{"not in the survey", filepath.Join(t.TempDir(), copyName), "", "not one of the Legacy copies"},
 	} {
 		err := checkRemovable(s, c.root, c.self)
@@ -621,5 +771,259 @@ func TestSteamEntryHasTheGameIcon(t *testing.T) {
 	writeFile(t, filepath.Join(cfg, shortcutsFile), writeVDF([]vdfKV{{key: "shortcuts", kind: 0, kids: []vdfKV{old}}}))
 	if res, err := AddSteamShortcut(cfg, exe); err != nil || !res.Existing || res.Fixed || icon() != exe {
 		t.Fatalf("an entry with no icon: %v %+v, icon %q", err, res, icon())
+	}
+}
+
+// TestBrowseLocalFilesFindsTheFolder: Steam opens the entry's folder text as it stands, so an entry with quotes around it (up to 0.1.3)
+// loses them in Repair, also when Steam writes its old list back as it closes. A folder the player set stays.
+func TestBrowseLocalFilesFindsTheFolder(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	root := filepath.Join(l, "steamapps", "common", copyName)
+	legacyTree(t, root)
+	cfg, exe := steamCfg(t, "1"), gameExe(root)
+	file, dir := filepath.Join(cfg, shortcutsFile), filepath.Dir(exe)
+	put := func(start string) []byte {
+		e := newShortcutEntry(0, exe)
+		for i := range e.kids {
+			if e.kids[i].is("StartDir") {
+				e.kids[i].str = start
+			}
+		}
+		b := writeVDF([]vdfKV{{key: "shortcuts", kind: 0, kids: []vdfKV{e}}})
+		writeFile(t, file, b)
+		return b
+	}
+	start := func() string {
+		b, _ := os.ReadFile(file)
+		kids, _ := parseVDF(b)
+		_, list := shortcutList(kids)
+		return entryField(list[0], "StartDir")
+	}
+	old := put(`"` + dir + `"`)
+	d := setupFor(t, l, &fakeUI{}, true, cfg, t.TempDir(), "")
+	open := true
+	d.steamRunning = func() bool {
+		if open {
+			open = false
+			return true
+		}
+		writeFile(t, file, old) // Steam's own list, as it closes
+		return false
+	}
+	note, listed, closed := d.addToSteamLibrary(root)
+	if start() != dir+string(filepath.Separator) || !listed || !closed || note != "Steam's Browse local files now works for The Isle Legacy." {
+		t.Fatalf("folder %q, listed %v, closed %v, said %q", start(), listed, closed, note)
+	}
+	if note, _, _ := d.addToSteamLibrary(root); note != entryThere {
+		t.Fatalf("the second time: %q", note)
+	}
+	for _, own := range []string{dir, `"C:\Games"`, "", dir + string(filepath.Separator)} {
+		put(own)
+		if res, err := AddSteamShortcut(cfg, exe); err != nil || res.FolderFixed || start() != own {
+			t.Fatalf("%q became %q: %+v %v", own, start(), res, err)
+		}
+	}
+}
+
+// TestDamagedLegacyIsNotAllSet: after Repair's full check found damage, the ready screen says so on every round instead of "all set",
+// and a Reinstall ends that.
+func TestDamagedLegacyIsNotAllSet(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	root, sample := filepath.Join(l, "steamapps", "common", copyName), t.TempDir()
+	legacyTree(t, sample)
+	os.RemoveAll(filepath.Join(sample, filepath.FromSlash(modsRel)))
+	defer func(b int64) { legacyBytes = b }(legacyBytes)
+	legacyBytes, _ = treeBytes(sample)
+	legacyTree(t, root)
+	writeFiles(t, root, map[string]string{paksRel + "/" + mainPak: "x" + fakePak[1:]})
+	repairs, answer := 0, pick(map[string]int{"Reinstall Legacy": 0}, 0, 1, 0) // Repair, the shortcut, Repair with a Reinstall
+	u := &fakeUI{}
+	u.answer = func(c choice) int {
+		if c.Title == "Repair The Isle Legacy" {
+			if repairs++; repairs == 2 {
+				return 1
+			}
+		}
+		return answer(c)
+	}
+	d := setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "")
+	d.depot = func() error {
+		legacyTree(t, stagingDir(l))
+		return os.RemoveAll(filepath.Join(stagingDir(l), filepath.FromSlash(modsRel)))
+	}
+	Setup(d)
+	var ends []string
+	for _, c := range u.asked {
+		if c.Title == "Legacy Is Installed" {
+			ends = append(ends, c.Text[strings.LastIndex(c.Text, "\n")+1:])
+		}
+	}
+	const all, bad = "You're all set. It's now safe to press Done.", mainPak + " is damaged. Reinstall Legacy replaces it. It's under Repair The Isle Legacy."
+	if want := []string{all, bad, bad, all}; !slices.Equal(ends, want) {
+		t.Fatalf("the ready screens end with\n%s", strings.Join(ends, "\n"))
+	}
+}
+
+// TestEvrimaModsDoNotHideLegacy: Evrima's containers among the mods leave Legacy recognised; Evrima itself, and a folder without
+// Legacy's main file, are not Legacy.
+func TestEvrimaModsDoNotHideLegacy(t *testing.T) {
+	root := t.TempDir()
+	legacyTree(t, root)
+	writeFiles(t, root, map[string]string{paksRel + "/Io_P.utoc": "io", paksRel + "/Io_P.ucas": "io"})
+	if !isLegacyBuild(root) {
+		t.Error("an Evrima mod in Paks hides Legacy")
+	}
+	writeFiles(t, root, map[string]string{paksRel + "/global.utoc": "io"})
+	if isLegacyBuild(root) {
+		t.Error("Evrima's own containers count as Legacy")
+	}
+	os.Remove(filepath.Join(root, filepath.FromSlash(paksRel+"/global.utoc")))
+	os.Rename(filepath.Join(root, filepath.FromSlash(paksRel+"/"+mainPak)), filepath.Join(root, filepath.FromSlash(paksRel+"/pakchunk0-WindowsClient.pak")))
+	if isLegacyBuild(root) {
+		t.Error("Evrima's paks count as Legacy")
+	}
+}
+
+// TestNewerLegacyIsNotCalledDamaged: a Legacy newer than this program has another main file with its own .sig, both whole.
+func TestNewerLegacyIsNotCalledDamaged(t *testing.T) {
+	root := t.TempDir()
+	legacyTree(t, root)
+	writeFiles(t, root, map[string]string{paksRel + "/" + mainPak: "newer" + fakePak, paksRel + "/" + mainSig: "newer"})
+	if line, broken := checkMainPak(root); line != "" || broken {
+		t.Errorf("a newer Legacy: %q", line)
+	}
+	writeFiles(t, root, map[string]string{paksRel + "/" + mainPak: "newer" + fakePak[:100]})
+	if _, broken := checkMainPak(root); !broken {
+		t.Error("a newer Legacy that is cut off counts as whole")
+	}
+}
+
+// TestCutOffLegacyIsNotTaken: Steam's own Legacy without its whole main file is left to Steam's Verify, nothing moved, but only while
+// Steam is on Legacy: set to Evrima, Verify would bring Evrima, so Legacy moves and the ready screen names Reinstall. The player's own
+// one ("I Already Have Legacy") gets the screen with Reinstall, which knows the folder.
+func TestCutOffLegacyIsNotTaken(t *testing.T) {
+	l, steamRoot := lib(t, "public", false)
+	writeFiles(t, steamRoot, map[string]string{paksRel + "/" + mainPak: fakePak[:100]})
+	u := &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
+	if Setup(setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "")) || u.titles() != "Legacy Can't Start" || !isLegacyBuild(steamRoot) ||
+		!strings.Contains(u.asked[0].Text, "Verify integrity of game files") {
+		t.Fatalf("Steam's Legacy, cut off: %s", u.titles())
+	}
+
+	l, steamRoot = lib(t, "evrima", false) // Legacy's files, and Steam already set to Evrima
+	writeFiles(t, steamRoot, map[string]string{paksRel + "/" + mainPak: fakePak[:100]})
+	u = &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 0})}
+	if done := Setup(setupFor(t, l, u, false, steamCfg(t, "1"), t.TempDir(), "")); !done || strings.Contains(u.titles(), "Can't Start") ||
+		!strings.HasSuffix(asked(u, "Legacy Is Installed").Text, "Reinstall Legacy replaces it. It's under Repair The Isle Legacy.") {
+		t.Fatalf("a cut-off Legacy with Steam on Evrima: %s\n%s", u.titles(), u.asked[len(u.asked)-1].Text)
+	}
+
+	l, _ = lib(t, "evrima", true)
+	own := filepath.Join(t.TempDir(), "My Legacy")
+	legacyTree(t, own)
+	writeFiles(t, own, map[string]string{paksRel + "/" + mainPak: fakePak[:100]})
+	sample, cfg := t.TempDir(), steamCfg(t, "1")
+	legacyTree(t, sample)
+	os.RemoveAll(filepath.Join(sample, filepath.FromSlash(modsRel)))
+	defer func(b int64) { legacyBytes = b }(legacyBytes)
+	legacyBytes, _ = treeBytes(sample)
+	u = &fakeUI{answer: pick(map[string]int{"Legacy and Evrima Side by Side": 2, "Legacy Can't Start": 0, "Reinstall Legacy": 0}), folder: own}
+	d := setupFor(t, l, u, false, cfg, t.TempDir(), filepath.Join(t.TempDir(), "TheIsle"))
+	d.depot = func() error {
+		legacyTree(t, stagingDir(l))
+		return os.RemoveAll(filepath.Join(stagingDir(l), filepath.FromSlash(modsRel)))
+	}
+	if _, broken := checkMainPak(own); !broken || !Setup(d) || !inSteamLibrary(cfg, gameExe(own)) || strings.Contains(u.titles(), "Add The Isle Legacy") {
+		t.Fatalf("the player's own Legacy, cut off: %s\n%s", u.titles(), u.asked[len(u.asked)-1].Text)
+	}
+	if line, broken := checkMainPak(own); broken {
+		t.Fatalf("after the Reinstall: %s", line)
+	}
+}
+
+// TestUpdateWaitingInSteam: an Evrima whose update waits in Steam is installed all the same, and the setup goes on; one Steam is working
+// on, and a Legacy that may be turning into Evrima, are waited for.
+func TestUpdateWaitingInSteam(t *testing.T) {
+	for _, c := range []struct {
+		flags  string
+		evrima bool
+		want   bool
+	}{{"4", true, true}, {"6", true, true}, {"518", true, true}, {"1030", true, false}, {"1026", true, false}, {"6", false, false}, {"4", false, true}} {
+		l, _ := lib(t, "evrima", c.evrima)
+		acfFile := manifestPath(filepath.Join(l, "steamapps"))
+		writeFile(t, acfFile, []byte(strings.Replace(acf("The Isle", "evrima"), "\"4\"", "\""+c.flags+"\"", 1)))
+		if s := surveyLibs([]string{l}); s.Steam == nil || s.Steam.Complete != c.want {
+			t.Errorf("StateFlags %s, Evrima %v: %+v", c.flags, c.evrima, s.Steam)
+		}
+	}
+}
+
+// TestStoppedDownloadIsToldAgain: a download that has begun and then stands still, with Steam open all the time, is given to Steam
+// again, and goes on.
+func TestStoppedDownloadIsToldAgain(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	sample := t.TempDir()
+	legacyTree(t, sample)
+	defer func(b int64) { legacyBytes = b }(legacyBytes)
+	legacyBytes, _ = treeBytes(sample)
+	u, told := &fakeUI{answer: pick(nil)}, 0
+	d := setupFor(t, l, u, true, steamCfg(t, "1"), t.TempDir(), "")
+	d.clip = func(string) error { t.Error("the player was asked to paste"); return nil }
+	d.depot = func() error {
+		if told++; told == 1 {
+			writeFiles(t, stagingDir(l), map[string]string{"TheIsle.exe": "launcher"})
+		} else {
+			legacyTree(t, stagingDir(l))
+		}
+		return nil
+	}
+	if _, ok := d.downloadLegacy(); !ok || told != 2 || u.waits["Downloading Legacy"] < stillLooks {
+		t.Fatalf("downloaded %v, Steam was told %d times, %d looks", ok, told, u.waits["Downloading Legacy"])
+	}
+}
+
+// TestReinstallSaysNoRoomFirst: a Reinstall that has to copy to another drive without room for a second Legacy says so before the
+// download, not after it.
+func TestReinstallSaysNoRoomFirst(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	root := filepath.Join(l, "steamapps", "common", copyName)
+	legacyTree(t, root)
+	defer func(f func(a, b string) bool) { sameDrive = f }(sameDrive)
+	sameDrive = func(a, b string) bool { return false }
+	u := &fakeUI{answer: pick(map[string]int{"Reinstall Legacy": 0})}
+	d := setupFor(t, l, u, true, steamCfg(t, "1"), t.TempDir(), "")
+	d.free = func(string) (int64, error) { return 5 << 30, nil }
+	d.depot = func() error { t.Error("Legacy was downloaded without the room for it"); return nil }
+	said, replaced := d.downloadAgain(root)
+	if replaced || !strings.Contains(said, "Not enough room") || strings.Contains(said, "change the location") || len(u.asked) > 0 {
+		t.Fatalf("said %q; screens %s", said, u.titles())
+	}
+}
+
+// TestUninstallNamesWhatElseGoes: the question for the folder this program made names what is in it besides Legacy.
+func TestUninstallNamesWhatElseGoes(t *testing.T) {
+	l, _ := lib(t, "evrima", true)
+	root := filepath.Join(l, "steamapps", "common", copyName)
+	legacyTree(t, root)
+	writeFiles(t, root, map[string]string{"DisabledPaks/Off_P.pak": "x", "runasadmin.vdf": "x"})
+	u := &fakeUI{answer: pick(nil)}
+	setupFor(t, l, u, true, steamCfg(t, "1"), t.TempDir(), "").removeCopy(root)
+	if text := asked(u, "Uninstall The Isle Legacy?").Text; !strings.Contains(text, "deleted with it: DisabledPaks.") {
+		t.Fatalf("the question:\n%s", text)
+	}
+}
+
+// TestReadOnlyAppIDIsFine: a steam_appid.txt that is already right isn't written again, so a read-only one stops nothing.
+func TestReadOnlyAppIDIsFine(t *testing.T) {
+	root := t.TempDir()
+	legacyTree(t, root)
+	file := filepath.Join(filepath.Dir(gameExe(root)), appIDFile)
+	writeFile(t, file, []byte(steamAppID+"\r\n"))
+	if err := os.Chmod(file, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(file, 0o644)
+	if err := writeAppID(root); err != nil {
+		t.Fatal(err)
 	}
 }

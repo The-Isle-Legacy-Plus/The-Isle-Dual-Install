@@ -29,7 +29,7 @@ import (
 )
 
 // version is this program's own version.
-const version = "0.1.3"
+const version = "0.1.4"
 
 // notAffiliated is the small line at the bottom of every screen, so nobody takes this for the game's own developers' work.
 const notAffiliated = "Fan-made. Not affiliated with Afterthought LLC, the developers of The Isle."

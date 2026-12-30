@@ -146,6 +146,10 @@ func shortcutAppID(quotedExe, name string) uint32 {
 	return crc32.ChecksumIEEE([]byte(quotedExe+name)) | 0x80000000
 }
 
+// startDir is the folder of an entry the way Steam itself writes it. Steam's "Browse local files" opens exactly this text, so with
+// quotes around it (up to 0.1.3) nothing opened.
+func startDir(exe string) string { return filepath.Dir(exe) + string(filepath.Separator) }
+
 // newShortcutEntry is the entry: the copy's game program, its own folder to start in, and the flag that gives Legacy its own Saved
 // folder. The icon is the game program, a path without quotes as Steam writes it: with none, Steam shows no icon in places.
 func newShortcutEntry(index int, exe string) vdfKV {
@@ -156,7 +160,7 @@ func newShortcutEntry(index int, exe string) vdfKV {
 		n("appid", shortcutAppID(q, steamAppName)),
 		s("AppName", steamAppName),
 		s("Exe", q),
-		s("StartDir", `"`+filepath.Dir(exe)+`"`),
+		s("StartDir", startDir(exe)),
 		s("icon", exe),
 		s("ShortcutPath", ""),
 		s("LaunchOptions", savedFlag),
@@ -206,6 +210,7 @@ func checkShortcutsDir(cfgDir, exe string) error {
 type ShortcutResult struct {
 	Added, Existing bool
 	Fixed           bool // the entry was there without the launch option for Legacy's own settings folder: it was put back
+	FolderFixed     bool // the entry's folder had quotes around it (startDir)
 	Removed         int
 	Backup          string // the copy of the old file ("" when there was no file)
 }
@@ -298,12 +303,12 @@ func replaceFile(path string, data []byte) error {
 // AddSteamShortcut adds the Legacy copy's game program as a Non-Steam game (one entry, after the player's own). An entry for the same
 // program that is already there keeps everything the player changed, with one exception: the launch option that gives Legacy its own
 // settings folder is put back in front of the player's own options (after %command%) when it is gone (Fixed), because without it Legacy and Evrima
-// share their settings again. An empty icon gets the game program too. With Steam running the caller adds it again once Steam has closed (addToSteamLibrary).
+// share their settings again. An empty icon gets the game program too, and the folder loses the quotes of up to 0.1.3 (FolderFixed). With Steam running the caller adds it again once Steam has closed (addToSteamLibrary).
 func AddSteamShortcut(cfgDir, exe string) (ShortcutResult, error) {
 	if err := checkShortcutsDir(cfgDir, exe); err != nil {
 		return ShortcutResult{}, err
 	}
-	var found, fixed bool
+	var found, fixed, folder bool
 	id := shortcutAppID(`"`+filepath.Clean(exe)+`"`, steamAppName)
 	res, err := editShortcuts(cfgDir, func(list []vdfKV) ([]vdfKV, bool) {
 		next := 0
@@ -323,13 +328,16 @@ func AddSteamShortcut(cfgDir, exe string) (ShortcutResult, error) {
 					case f.kind == 1 && f.is("icon") && f.str == "": // an entry from before the icon was set
 						iconSet = true
 						kids[j].str = filepath.Clean(exe)
+					case f.kind == 1 && f.is("StartDir") && strings.HasPrefix(f.str, `"`) && sameFolder(strings.Trim(f.str, `"`), filepath.Dir(exe)):
+						folder = true
+						kids[j].str = startDir(filepath.Clean(exe))
 					}
 				}
 				if !has { // no LaunchOptions field at all: Legacy would share Evrima's settings
 					fixed = true
 					kids = append(kids, vdfKV{key: "LaunchOptions", kind: 1, str: savedFlag})
 				}
-				if !fixed && !iconSet {
+				if !fixed && !iconSet && !folder {
 					return list, false
 				}
 				list = append([]vdfKV{}, list...)
@@ -346,7 +354,7 @@ func AddSteamShortcut(cfgDir, exe string) (ShortcutResult, error) {
 		return ShortcutResult{}, err
 	}
 	addArt(cfgDir, id)
-	res.Added, res.Existing, res.Fixed = !found, found, fixed
+	res.Added, res.Existing, res.Fixed, res.FolderFixed = !found, found, fixed, folder
 	return res, nil
 }
 

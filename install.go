@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -210,6 +214,9 @@ func existingDir(p string) string {
 // writeAppID writes steam_appid.txt next to the game program of a game folder.
 func writeAppID(root string) error {
 	dir := filepath.Dir(gameExe(root))
+	if b, err := os.ReadFile(filepath.Join(dir, appIDFile)); err == nil && strings.TrimSpace(string(b)) == steamAppID {
+		return nil // already right, and it may be read-only
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -232,6 +239,134 @@ func gameProgram(root string) string {
 		}
 	}
 	return ""
+}
+
+// ---- the main game file ----
+
+// mainPak holds nearly the whole game, and Legacy opens it only with its own mainSig beside it. When it cannot, it stops with "Failed to
+// open descriptor file ../../../TheIsle/TheIsle.uproject". Mods bring a copy of that .sig under their own name.
+const (
+	paksRel = "TheIsle/Content/Paks"
+	mainPak = "TheIsle-WindowsClient.pak"
+	mainSig = "TheIsle-WindowsClient.sig"
+)
+
+// The size and the SHA-256 Steam's Legacy has them with (vars only so the tests can use a small made-up game).
+var (
+	mainPakBytes int64 = 21329463797
+	mainSigSHA         = "78d4cc965897cc37bde5b8e32b5606f0c452096fb559840b4f6d89a5a5191feb"
+)
+
+// checkMainPak looks at Legacy's main game file and puts its .sig back from a mod's copy when that is what is wrong. It returns the line
+// for the screen ("" when nothing is wrong), and whether only Reinstall Legacy helps. The .pak is judged by its size and its footer, which is written last.
+// Damage inside a .pak of the right size is scanMainPak's to find, which reads all of it. A whole .pak of another size with a .sig that isn't
+// ours either is a Legacy newer than this program, not a damaged one. Mods only Evrima can load are named too.
+func checkMainPak(root string) (line string, reinstall bool) {
+	paks := filepath.Join(root, filepath.FromSlash(paksRel))
+	pak, sig := filepath.Join(paks, mainPak), filepath.Join(paks, mainSig)
+	f, err := os.Open(pak)
+	if errors.Is(err, fs.ErrNotExist) {
+		return mainPak + " is missing, so Legacy can't start. If you moved or renamed it, put it back in " + paks + ". If not, use Reinstall Legacy.", true
+	}
+	if err != nil {
+		return mainPak + " couldn't be opened, so Legacy can't start (" + err.Error() + "). Another program may be using it.", false
+	}
+	f.Close()
+	version := pakVersion(pak)
+	fi, err := os.Stat(pak)
+	if err == nil && fi.Size() != mainPakBytes && version > 0 && version <= legacyPakVersion && fileExists(sig) && readMainSig(sig) == nil {
+		return evrimaModsLine(root), false
+	}
+	if err != nil || fi.Size() != mainPakBytes || version == 0 {
+		return mainPak + " is damaged or incomplete, so Legacy can't start. Reinstall Legacy replaces it.", true
+	}
+	if readMainSig(sig) != nil {
+		return evrimaModsLine(root), false
+	}
+	files, _, _, _ := listTree(paks)
+	for _, c := range files {
+		if !strings.EqualFold(filepath.Ext(c.Rel), ".sig") {
+			continue
+		}
+		if b := readMainSig(filepath.Join(paks, c.Rel)); b != nil {
+			if err := os.WriteFile(sig, b, 0o644); err != nil {
+				return mainSig + " is missing or damaged and couldn't be put back (" + err.Error() + ").", false
+			}
+			return mainSig + " was missing or damaged, and Legacy can't start without it. It's fixed now.", false
+		}
+	}
+	return mainSig + " is missing or damaged, so Legacy can't start. Reinstall Legacy replaces it.", true
+}
+
+// evrimaModsLine names the files in Legacy's Paks folder (its mods folder too) that only Evrima can load ("" when there are none).
+func evrimaModsLine(root string) string {
+	_, evrima, _ := splitMods(root, paksRel)
+	if len(evrima) == 0 {
+		return ""
+	}
+	var names []string
+	for _, f := range evrima {
+		names = append(names, f.Rel)
+	}
+	return "Legacy may not start, because it has Evrima mods in it: " + someOf(names) + ". Take them out of " + filepath.Join(root, filepath.FromSlash(paksRel)) + "."
+}
+
+// someOf lists the first three names, and how many more there are.
+func someOf(names []string) string {
+	if n := len(names) - 3; n > 0 {
+		return fmt.Sprintf("%s and %d more", strings.Join(names[:3], ", "), n)
+	}
+	return strings.Join(names, ", ")
+}
+
+var errPakDamaged = errors.New(mainPak + " is damaged. Reinstall Legacy replaces it.")
+
+// scanMainPak reads the whole main game file against the checksums at the end of its .sig (a CRC-32 for each 64 KB). A copy that went
+// wrong keeps the size and often the footer, all checkMainPak looks at. errPakDamaged = a piece is wrong or can't be read; any other
+// error = not checked (stopped by the player, or a file that checkMainPak has already named).
+func scanMainPak(ctx context.Context, root string, prog CopyProgress) error {
+	const piece = 64 << 10
+	paks := filepath.Join(root, filepath.FromSlash(paksRel))
+	sums := readMainSig(filepath.Join(paks, mainSig))
+	table := int((mainPakBytes + piece - 1) / piece * 4)
+	if len(sums) < table {
+		return errors.New("no checksums")
+	}
+	sums = sums[len(sums)-table:]
+	f, err := os.Open(filepath.Join(paks, mainPak))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	buf := make([]byte, 16*piece)
+	for done := int64(0); done < mainPakBytes; {
+		b := buf[:min(int64(len(buf)), mainPakBytes-done)]
+		if _, err := io.ReadFull(f, b); err != nil {
+			return errPakDamaged
+		}
+		done += int64(len(b))
+		for ; len(b) > 0; b, sums = b[min(piece, len(b)):], sums[4:] {
+			if crc32.ChecksumIEEE(b[:min(piece, len(b))]) != binary.LittleEndian.Uint32(sums) {
+				return errPakDamaged
+			}
+		}
+		prog(done, mainPakBytes, checkingPak)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const checkingPak = "Checking Legacy's main game file. This can take a few minutes."
+
+// readMainSig returns the bytes of a .sig file when they are the game's own (nil when they are not, or it can't be read).
+func readMainSig(path string) []byte {
+	b, _ := os.ReadFile(path)
+	if h := sha256.Sum256(b); hex.EncodeToString(h[:]) != mainSigSHA {
+		return nil
+	}
+	return b
 }
 
 // ---- the player's mods ----
@@ -259,12 +394,12 @@ func pakVersion(path string) uint32 {
 	return 0
 }
 
-// splitMods sorts the files in a game folder's mods folder into those Legacy can load and those only Evrima can: IoStore containers
+// splitMods sorts the files in a game folder's mods folder (rel; or all of Paks) into those Legacy can load and those only Evrima can: IoStore containers
 // (.utoc/.ucas), paks newer than Legacy reads, and whatever shares a name with one of them (its .sig). A player who had Steam on
 // Evrima before has such files in the folder Steam now calls Legacy. No mods folder is no mods; a folder that cannot be read is an
 // error.
-func splitMods(root string) (legacy, evrima []treeFile, err error) {
-	dir := filepath.Join(root, filepath.FromSlash(modsRel))
+func splitMods(root, rel string) (legacy, evrima []treeFile, err error) {
+	dir := filepath.Join(root, filepath.FromSlash(rel))
 	files, _, _, err := listTree(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, nil
@@ -293,7 +428,7 @@ func splitMods(root string) (legacy, evrima []treeFile, err error) {
 // ModFiles lists the Legacy mods in a game folder's mods folder (slash paths relative to it) and their size; none when there is no
 // folder or it cannot be read.
 func ModFiles(root string) (names []string, bytes int64) {
-	legacy, _, _ := splitMods(root)
+	legacy, _, _ := splitMods(root, modsRel)
 	for _, f := range legacy {
 		names = append(names, filepath.ToSlash(f.Rel))
 		bytes += f.Size
@@ -301,15 +436,9 @@ func ModFiles(root string) (names []string, bytes int64) {
 	return names, bytes
 }
 
-// EvrimaMods lists the files in a game folder's mods folder that only Evrima can load (slash paths relative to it).
-func EvrimaMods(root string) (names []string) {
-	names, _ = evrimaMods(root)
-	return names
-}
-
-// evrimaMods is EvrimaMods with the error of a mods folder that cannot be read.
+// evrimaMods lists the files in a game folder's mods folder that only Evrima can load (slash paths relative to it).
 func evrimaMods(root string) (names []string, err error) {
-	_, evrima, err := splitMods(root)
+	_, evrima, err := splitMods(root, modsRel)
 	for _, f := range evrima {
 		names = append(names, filepath.ToSlash(f.Rel))
 	}
@@ -322,7 +451,7 @@ func evrimaMods(root string) (names []string, err error) {
 // files in it are the Legacy build (never Evrima), and it fails, changing nothing, when dest is on another drive, already holds
 // something, or Windows refuses (the game, or anything else, has a file in it open). Evrima's mods then go
 // back into Steam's folder, where Evrima looks for them; one that cannot be put back is still in dest's
-// mods folder (EvrimaMods(dest) names it).
+// mods folder (checkMainPak names it).
 func MoveFromSteam(steamRoot, dest string) error {
 	steamRoot, dest = filepath.Clean(steamRoot), filepath.Clean(dest)
 	if _, managed := readManifest(steamRoot); !managed || !isLegacyBuild(steamRoot) {
@@ -399,8 +528,9 @@ func checkRemovable(s Survey, root, self string) error {
 	case filepath.Dir(root) == root:
 		return fmt.Errorf("%s is a whole drive; this program never deletes it", root)
 	}
-	if names := otherFolders(root); len(names) > 0 {
-		return fmt.Errorf("%s has other folders in it too (%s), so this program doesn't delete it", root, strings.Join(names, ", "))
+	// The folder this program makes, by its name, is Legacy's own; the Uninstall question names what else is in it.
+	if names := otherThings(root); len(names) > 0 && !strings.EqualFold(filepath.Base(root), copyName) {
+		return fmt.Errorf("%s has other things in it too (%s), so this program doesn't touch it. Move them somewhere else first", root, someOf(names))
 	}
 	if _, managed := readManifest(root); managed {
 		return fmt.Errorf("Steam has an install record for %s; nothing was deleted", root)
@@ -408,25 +538,61 @@ func checkRemovable(s Survey, root, self string) error {
 	return nil
 }
 
-// otherFolders names the folders beside the game's own two in root. A folder the player picked may hold more than Legacy (a games
-// folder the game was unpacked into), and that must not go with it. The folder this program makes, by its name, holds only Legacy.
-func otherFolders(root string) (names []string) {
-	if strings.EqualFold(filepath.Base(root), copyName) {
-		return nil
-	}
+// otherThings names the files and folders beside the game's own in root. A folder the player picked may hold more than Legacy (a games
+// or a downloads folder the game was unpacked into), and that must not go with it.
+func otherThings(root string) (names []string) {
 	ents, _ := os.ReadDir(root)
 	for _, e := range ents {
-		if e.IsDir() && !strings.EqualFold(e.Name(), "Engine") && !strings.EqualFold(e.Name(), "TheIsle") {
+		switch strings.ToLower(e.Name()) {
+		case "engine", "theisle", "theisle.exe", "manifest_debugfiles_win64.txt", "manifest_nonufsfiles_win64.txt", appIDFile:
+		case "runasadmin.vdf", "installscript.vdf": // Steam's own, left there when it installs the game
+		default:
 			names = append(names, e.Name())
 		}
 	}
 	return names
 }
 
+// checkAside says why the old copy in root can't be set aside for a Reinstall: there is something under that name already.
+func checkAside(root string) error {
+	if _, err := os.Lstat(root + ".old"); err == nil {
+		return fmt.Errorf("%s is in the way. It's probably your old Legacy from a Reinstall that was stopped. Take any mods you still need out of it, then delete it and try again", root+".old")
+	}
+	return nil
+}
+
+// keepOwn moves everything in the old copy that the fresh one doesn't have into the fresh one, so nothing the player put there is lost
+// (mods, ReShade, folders of their own). A file both have is the game's: the fresh one stays.
+func keepOwn(old, fresh string) error {
+	ents, err := os.ReadDir(old)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		from, to := filepath.Join(old, e.Name()), filepath.Join(fresh, e.Name())
+		switch fi, err := os.Lstat(to); {
+		case err != nil: // the fresh game doesn't have it
+		case fi.IsDir() && e.IsDir():
+			if err := keepOwn(from, to); err != nil {
+				return err
+			}
+			continue
+		case !fi.IsDir() && !e.IsDir():
+			continue
+		case !fi.IsDir() || os.Remove(to) != nil: // a folder and a file under one name; an empty folder makes way
+			return fmt.Errorf("%s is in the way", to)
+		}
+		if err := os.Rename(from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReplaceCopy swaps the fresh Legacy download the survey found (Steam's depot download folder) in for the separate Legacy copy in
-// root, keeping the copy's mods folder: the Repair screen's "Reinstall Legacy". It works on the same folders RemoveCopy would
-// delete and no others. The old copy is set aside under another name first and deleted only once the fresh one is in place, set up,
-// with the mods in it; when the fresh one does not arrive, the old copy is put back.
+// root, keeping everything the player put into the copy (keepOwn): the Repair screen's "Reinstall Legacy". It works on the same folders
+// RemoveCopy would delete and no others. The old copy is set aside under another name first and deleted only once the fresh one is in
+// place, set up, with the player's files in it; when the fresh one does not arrive, the old copy is put back.
 func ReplaceCopy(ctx context.Context, s Survey, root, self string, p InstallPlan) (InstallResult, error) {
 	root = filepath.Clean(root)
 	if s.Staging == "" || sameFolder(root, s.Staging) {
@@ -443,8 +609,8 @@ func ReplaceCopy(ctx context.Context, s Survey, root, self string, p InstallPlan
 		return InstallResult{}, fmt.Errorf("%w: it holds %s, the Legacy game is %s", errIncomplete, humanSize(total), humanSize(p.Bytes))
 	}
 	aside := root + ".old"
-	if _, err := os.Stat(aside); err == nil {
-		return InstallResult{}, fmt.Errorf("%s is in the way (left from an earlier try); delete or move it first", aside)
+	if err := checkAside(root); err != nil {
+		return InstallResult{}, err
 	}
 	if err := os.Rename(root, aside); err != nil {
 		return InstallResult{}, fmt.Errorf("the Legacy folder is in use (is the game running?): %w", err)
@@ -459,12 +625,8 @@ func ReplaceCopy(ctx context.Context, s Survey, root, self string, p InstallPlan
 		}
 		return res, err
 	}
-	oldMods, newMods := filepath.Join(aside, filepath.FromSlash(modsRel)), filepath.Join(root, filepath.FromSlash(modsRel))
-	if _, e := os.Stat(oldMods); e == nil {
-		os.Remove(newMods) // an empty one in the fresh game makes way; one with files in it stays and the rename says so
-		if e := os.Rename(oldMods, newMods); e != nil {
-			return res, fmt.Errorf("the fresh Legacy is in place, but your mods couldn't be moved (%v). They're still in %s", e, oldMods)
-		}
+	if e := keepOwn(aside, root); e != nil {
+		return res, fmt.Errorf("the fresh Legacy is in place, but not all of your mods could be moved (%v). The rest are still in %s", e, aside)
 	}
 	if e := os.RemoveAll(aside); e != nil {
 		return res, fmt.Errorf("the fresh Legacy is in place with your mods, but the old files couldn't be deleted (%v). Delete %s yourself", e, aside)

@@ -28,6 +28,8 @@ const roomMargin = 1 << 30
 // The waits, counted in polls.
 const (
 	startLooks = 45 // Steam gets three minutes to begin the download (it may have to start and sign in first)
+	againLooks = 15 // after a minute without it Steam is told once more: one that is still starting may drop the command
+	stillLooks = 75 // a begun download that hasn't moved for five minutes has stopped, and Steam is told once more
 	goneLooks  = 3  // Steam is gone when it is not running this many polls in a row
 	doneLooks  = 3  // the download is done once its folder has the whole size this many polls in a row
 	closeWait  = 8  // Steam gets about half a minute to close by itself before the player is asked to close it
@@ -151,13 +153,13 @@ func Setup(d setupDeps) bool {
 		s := d.survey()
 		switch {
 		case len(s.Copies) > 0:
-			return d.found(s.Copies[0])
+			return d.found(s.Copies[0], false)
 		case s.Steam == nil:
 			if !d.installFromSteam() {
 				return false
 			}
 		case !s.Steam.Complete:
-			if !d.waitFor("Waiting For Steam", "Steam is still installing The Isle. This window continues when it's done.",
+			if !d.waitFor("Waiting For Steam", "Steam is still installing The Isle. This window continues when it's done.\n\nIf Steam isn't downloading it, open Downloads in Steam and start it there.",
 				func(s Survey) bool { return s.Steam != nil && s.Steam.Complete }) {
 				return false
 			}
@@ -171,22 +173,52 @@ func Setup(d setupDeps) bool {
 }
 
 // found is a Legacy in a folder of its own that is already on this PC. One that is not in the Steam library yet is put there first: at
-// once while Steam is closed, after a yes while it is open, because it is closed and started again for that.
-func (d setupDeps) found(root string) bool {
+// once while Steam is closed, after a yes while it is open, because it is closed and started again for that (agreed = the player has
+// said that yes on the install screen).
+func (d setupDeps) found(root string, agreed bool) bool {
+	// a folder without its whole main game file (what is left of a Legacy) is not one to add to Steam and call installed
+	said := ""
+	line, broken := checkMainPak(root)
+	for ; broken; line, broken = checkMainPak(root) {
+		switch d.ask("Legacy Can't Start", strings.TrimSpace(said+"\n\n"+line), "Reinstall Legacy", "Uninstall The Isle Legacy", "Close") {
+		case 0:
+			said, _ = d.downloadAgain(root)
+		case 1:
+			if d.removeCopy(root) {
+				return true
+			}
+			if !isLegacyBuild(root) {
+				return false // a delete that stopped half way
+			}
+		default:
+			return false
+		}
+	}
+	n := readyNote{}
+	if said != "" {
+		n.rest = "\n\n" + said // the Reinstall
+	}
+	if again, _ := checkMainPak(root); line != "" && again == "" {
+		n.rest += "\n\n" + line // its .sig was put back; what is still wrong, the ready screen says
+	}
+	if agreed {
+		return d.listAndReady(root, n)
+	}
 	if d.steamDirs == nil {
-		return d.ready(root, readyNote{})
+		return d.ready(root, n)
 	}
 	dirs := d.steamDirs()
 	if len(dirs) == 0 || inSteamLibrary(dirs[0], gameExe(root)) {
-		return d.ready(root, readyNote{})
+		return d.ready(root, n)
 	}
 	if d.steamRunning == nil || d.steamRunning() {
 		if d.ask("Add The Isle Legacy to Steam", "Legacy is in "+root+"\n\nIt isn't in your Steam library yet. Press Add to put it there as The Isle Legacy. "+
 			steamRestarts, "Add", "Not Now") != 0 {
-			return d.ready(root, readyNote{entry: "The Isle Legacy isn't in your Steam library yet. Repair The Isle Legacy adds it."})
+			n.entry = "The Isle Legacy isn't in your Steam library yet. Repair The Isle Legacy adds it."
+			return d.ready(root, n)
 		}
 	}
-	return d.listAndReady(root, readyNote{})
+	return d.listAndReady(root, n)
 }
 
 // listAndReady puts the Legacy in root into the Steam library, then shows the ready screen.
@@ -347,6 +379,13 @@ const (
 // deleted. Steam is closed first, before anything is changed, so a Cancel while it closes leaves everything as it was and brings
 // the install screen back. Then the Steam entry, and the switch of Steam to Evrima.
 func (d setupDeps) moveFromSteam(s Survey) bool {
+	// Steam mends it for much less than a Reinstall would download, but only while Steam is on Legacy: set to Evrima, Verify brings Evrima.
+	// Then Legacy is moved as it is, and the ready screen names Reinstall.
+	if _, broken := checkMainPak(s.Steam.Root); broken && s.Steam.Branch == "public" {
+		d.ask("Legacy Can't Start", "You currently have Legacy installed on Steam, but it's damaged or incomplete, so it can't start.\n\n"+
+			"To fix it, in your Steam Library, right click The Isle > Properties > Installed Files > Verify integrity of game files. When Steam is done, run this again.", "Close")
+		return false
+	}
 	next := filepath.Join(filepath.Dir(s.Steam.Root), copyName) // next to Steam's own install
 	mods := "No Legacy mods found."
 	names, modBytes := ModFiles(s.Steam.Root)
@@ -404,9 +443,6 @@ func (d setupDeps) moveFromSteam(s Survey) bool {
 		dest, n.rest = d.moveCopy(first, dest)
 	}
 	modsDir := filepath.Join(dest, filepath.FromSlash(modsRel))
-	if k := len(EvrimaMods(dest)); k > 0 {
-		n.rest += fmt.Sprintf("\n\n%d Evrima mod files couldn't be moved back to Steam's folder. Take them out of %s yourself, or Legacy may not start.", k, modsDir)
-	}
 	if modsErr != nil {
 		n.rest += "\n\nYour Legacy mods couldn't be deleted (" + modsErr.Error() + "). They're in:\n  " + modsDir
 	}
@@ -494,7 +530,8 @@ func (d setupDeps) steamOther(s Survey) bool {
 		return false
 	}
 	if have {
-		return d.listAndReady(dest, readyNote{})
+		d.writePlace(dest) // so the survey knows it, for a Reinstall
+		return d.found(dest, true)
 	}
 	if s.Staging != "" {
 		return d.fromDownload(s, dest)
@@ -580,8 +617,15 @@ func (d setupDeps) downloadLegacy() (s Survey, ok bool) {
 	begin()
 	// Steam may still write a file at the whole size, so the size has to hold still; one that holds above it has files Legacy has not
 	var size, last int64 = 0, -1
+	var lastNote time.Time
+	still := 0
 	for whole := 0; d.ctx.Err() == nil; last = size {
 		size, _ = treeBytes(stage)
+		if now := depotNote(stage); size != last || !now.Equal(lastNote) {
+			still, lastNote = 0, now
+		} else {
+			still++
+		}
 		switch {
 		case size < legacyBytes || !depotNote(stage).IsZero():
 			whole = 0
@@ -602,8 +646,15 @@ func (d setupDeps) downloadLegacy() (s Survey, ok bool) {
 		switch {
 		case size != first || !depotNote(stage).Equal(note):
 			line = "Legacy is downloading through Steam. This window will continue automatically when it's finished."
+			if still == stillLooks { // Steam was restarted too fast to be seen gone, or gave up; a download that goes on isn't disturbed
+				still = 0
+				d.depot()
+			}
 		case looks < startLooks:
 			line, total = startingDownload, 0
+			if looks == againLooks {
+				d.depot() // an error is the same as no answer: the player pastes it later
+			}
 		case looks == startLooks:
 			line = d.pasteByHand()
 		}
@@ -706,6 +757,7 @@ type readyNote struct {
 	saved  string // Legacy's own settings folder couldn't be made
 	evrima string // goes under the line about Evrima
 	rest   string // warnings and what a button did: last, each with its own blank line in front
+	bad    string // why Legacy can't start: it ends the text in place of "You're all set"
 }
 
 // base is the game's folder in local app data ("" = unknown: the settings copy and the place file are skipped).
@@ -749,12 +801,24 @@ func (d setupDeps) ready(root string, n readyNote) bool {
 	}
 	d.writePlace(root)
 	n.saved = d.separateSaved()
+	if isLegacyBuild(root + ".old") {
+		n.rest += "\n\nThere's an older Legacy in " + root + ".old. If any mods are missing, look in there. Delete it when you don't need it anymore."
+	}
+	damaged := "" // what Repair's full check found; it stays true until a Reinstall
 	for {
+		n.bad = damaged
+		if line, _ := checkMainPak(root); line != "" {
+			if again, _ := checkMainPak(root); again == "" {
+				n.rest += "\n\n" + line // it just put the .sig back
+			} else {
+				n.bad = again
+			}
+		}
 		switch d.ui.Choose(choice{Title: "Legacy Is Installed", Text: d.readyText(root, n),
 			Options: []string{"Repair The Isle Legacy", "Add Desktop Shortcut", "Uninstall The Isle Legacy", "Done"},
 			Hints:   []string{repairHint, "", removeHint, ""}}) {
 		case 0:
-			n = readyNote{rest: d.repair(root)}
+			n, damaged = readyNote{}, d.repair(root)
 		case 1:
 			n = readyNote{rest: d.desktopShortcut(root)}
 		case 2:
@@ -775,13 +839,14 @@ func (d setupDeps) ready(root string, n readyNote) bool {
 const (
 	repairHint = "Fixes the usual problems: The Isle Legacy missing from your Steam library, the Steam subnet error, or Legacy and Evrima sharing settings again. " +
 		"You can also reset Legacy's settings or download Legacy again from there."
-	removeHint = "Deletes the The Isle Legacy folder and takes it out of your Steam library. Steam's default The Isle is never touched."
+	removeHint = "Deletes The Isle Legacy folder and takes it out of your Steam library. Steam's default The Isle is never touched."
 )
 
 // repair is the Repair Legacy button. First the quick fix, which changes nothing that works: the file
-// Legacy needs to find Steam, Legacy's own settings folder, and the Steam library entry with its flag for that folder. Then the two
-// bigger fixes as buttons. It returns the note for the ready screen.
-func (d setupDeps) repair(root string) string {
+// Legacy needs to find Steam, the main game file and its .sig, Legacy's own settings folder, and the Steam library entry with its flag
+// for that folder. Then the whole main game file is read, and the two
+// bigger fixes are buttons. It returns the damage that reading found, unless a Reinstall replaced the file ("" = none).
+func (d setupDeps) repair(root string) (damaged string) {
 	missing := !fileExists(filepath.Join(filepath.Dir(gameExe(root)), appIDFile))
 	var lines []string // what was fixed: a thing that was fine gets no line
 	switch _, err := InstallCopy(d.ctx, InstallPlan{Dest: root, Say: d.say}); {
@@ -791,6 +856,10 @@ func (d setupDeps) repair(root string) string {
 		lines = append(lines, "Steam file ("+appIDFile+"): couldn't be written ("+err.Error()+").")
 	case missing:
 		lines = append(lines, "Steam file ("+appIDFile+"): was missing, put back. That fixes the Steam subnet error.")
+	}
+	l, broken := checkMainPak(root)
+	if l != "" {
+		lines = append(lines, l)
 	}
 	if d.base() != "" {
 		switch res, err := CopySaved(d.ctx, d.base()); {
@@ -804,15 +873,27 @@ func (d setupDeps) repair(root string) string {
 		}
 	}
 	entry, _, closed := d.addToSteamLibrary(root)
+	if closed {
+		d.startSteam() // Steam was closed for the entry, so it is started again
+	}
+	if !broken { // last, because it takes minutes: a Cancel here keeps the fixes above
+		ctx, cancel := context.WithCancel(d.ctx)
+		defer cancel()
+		switch err := scanMainPak(ctx, root, d.bar("Checking Legacy", cancel)); {
+		case errors.Is(err, context.Canceled):
+			lines = append(lines, "You cancelled the check of Legacy's main game file.")
+		case err == errPakDamaged:
+			damaged = err.Error()
+			lines = append(lines, damaged)
+		}
+	}
 	if len(lines) == 0 && (entry == "" || entry == entryThere) {
 		lines = append(lines, "Nothing needed fixing.")
 	}
 	if entry != "" {
 		lines = append(lines, entry)
 	}
-	if closed {
-		d.startSteam() // Steam was closed for the entry, so it is started again
-	} else if d.steamRunning != nil && !d.steamRunning() {
+	if !closed && d.steamRunning != nil && !d.steamRunning() {
 		lines = append(lines, "Steam isn't running. Start Steam before you play Legacy.")
 	}
 	for {
@@ -824,11 +905,15 @@ func (d setupDeps) repair(root string) string {
 				lines = []string{r}
 			}
 		case 1:
-			if r := d.downloadAgain(root); r != "" {
+			r, replaced := d.downloadAgain(root)
+			if r != "" {
 				lines = []string{r}
 			}
+			if replaced {
+				damaged = ""
+			}
 		default:
-			return ""
+			return damaged
 		}
 	}
 }
@@ -865,11 +950,24 @@ func (d setupDeps) fixSettings() string {
 
 // downloadAgain is the Repair screen's "Reinstall Legacy": Steam downloads a fresh Legacy (or a finished download that is
 // already waiting is used), and it takes the place of the copy's game files, mods kept (ReplaceCopy). It returns what happened
-// ("" = nothing was done).
-func (d setupDeps) downloadAgain(root string) string {
+// ("" = nothing was done), and whether the game files are the fresh ones now.
+func (d setupDeps) downloadAgain(root string) (said string, replaced bool) {
 	s := d.survey()
-	if err := checkRemovable(s, root, d.self); err != nil { // said now, not after the download
-		return replacedText(InstallResult{}, err)
+	err := checkRemovable(s, root, d.self) // what would stop it at the end is said now, not after the download
+	if err == nil {
+		err = checkAside(root)
+	}
+	if err != nil {
+		return replacedText(InstallResult{}, err), false
+	}
+	from := s.Staging
+	if from == "" {
+		from = stagingDir(d.firstLib())
+	}
+	if !sameDrive(from, root) { // the fresh game is copied in while the old one is still there
+		if text, fits := d.room([]need{{root, legacyBytes + roomMargin, "a fresh Legacy", true}}); !fits {
+			return "Legacy wasn't replaced." + text + "\nFree up some space and try again.", false
+		}
 	}
 	text := "This downloads a fresh Legacy through Steam (about 22 GB) and replaces the game files in:\n  " + root +
 		"\nYour mods, settings and saves are kept. Close Legacy first."
@@ -878,12 +976,12 @@ func (d setupDeps) downloadAgain(root string) string {
 			"\nwith it. Your mods, settings and saves are kept. Close Legacy first."
 	}
 	if d.ask("Reinstall Legacy", text, "Start", "Cancel") != 0 {
-		return ""
+		return "", false
 	}
 	if s.Staging == "" {
 		var ok bool
 		if s, ok = d.downloadLegacy(); !ok {
-			return ""
+			return "", false
 		}
 	}
 	ctx, cancel := context.WithCancel(d.ctx)
@@ -891,7 +989,8 @@ func (d setupDeps) downloadAgain(root string) string {
 	if d.ui.Progress("Copying Legacy", "Starting...", 0, 0) {
 		cancel()
 	}
-	return replacedText(ReplaceCopy(ctx, s, root, d.self, InstallPlan{Bytes: legacyBytes, FreeBytes: d.free, Say: d.say, Progress: d.bar("Copying Legacy", cancel)}))
+	res, err := ReplaceCopy(ctx, s, root, d.self, InstallPlan{Bytes: legacyBytes, FreeBytes: d.free, Say: d.say, Progress: d.bar("Copying Legacy", cancel)})
+	return replacedText(res, err), res.Arrived
 }
 
 // replacedText is the Repair screen's line after ReplaceCopy.
@@ -905,7 +1004,7 @@ func replacedText(res InstallResult, err error) string {
 	case err != nil && res.Arrived: // the fresh game is in place; the error says what is left to do
 		text = sentence(err)
 	case err != nil:
-		return "Legacy wasn't replaced: " + err.Error()
+		return "Legacy wasn't replaced: " + strings.TrimSuffix(err.Error(), ".") + "."
 	}
 	if res.Leftover != "" {
 		text += " " + leftover(res.Leftover)
@@ -950,7 +1049,14 @@ func (d setupDeps) readyText(root string, n readyNote) string {
 	if evrima != "" {
 		text += "\n\n" + evrima
 	}
-	return text + n.rest + "\n\nYou're all set. It's now safe to press Done."
+	end := "You're all set. It's now safe to press Done."
+	if n.bad != "" {
+		end = n.bad
+		if strings.Contains(end, "Reinstall Legacy") {
+			end += " It's under Repair The Isle Legacy."
+		}
+	}
+	return text + n.rest + "\n\n" + end
 }
 
 // pickEvrima is how the player sets Steam to Evrima by hand, worded once.
@@ -1014,12 +1120,15 @@ func (d setupDeps) addToSteamLibrary(root string) (note string, listed, closed b
 			note += " Nothing in Steam was changed."
 		}
 		return note, false, false
-	case res.Existing && !res.Fixed:
+	case res.Existing && !res.Fixed && !res.FolderFixed:
 		return entryThere, true, false
 	}
 	added := steamAppName + " was added to your Steam library." // the old list is kept next to it (res.Backup)
-	if res.Fixed {
+	switch {
+	case res.Fixed:
 		added = steamAppName + "'s Steam entry had lost the launch option that keeps Legacy's settings apart. It's back."
+	case res.FolderFixed:
+		added = "Steam's Browse local files now works for " + steamAppName + "."
 	}
 	if d.steamRunning == nil || d.steamRunning() {
 		if !d.waitSteamClosed() {
@@ -1031,8 +1140,11 @@ func (d setupDeps) addToSteamLibrary(root string) (note string, listed, closed b
 			return added + " It couldn't be checked after Steam closed (" + err.Error() + "). Don't see it? Run this again and click Repair The Isle Legacy.", false, closed
 		}
 	}
-	if res.Fixed {
+	switch {
+	case res.Fixed:
 		return added + " Steam uses it when it starts again.", true, closed
+	case res.FolderFixed:
+		return added, true, closed
 	}
 	return added + " It will show up when Steam starts again.", true, closed
 }
@@ -1082,6 +1194,11 @@ func (d setupDeps) waitSteamClosed() bool {
 // removeCopy deletes the Legacy copy after a yes that names it and its size, then takes out our desktop shortcut and Steam entry.
 // true = it was removed.
 func (d setupDeps) removeCopy(root string) bool {
+	s := d.survey()
+	if err := checkRemovable(s, root, d.self); err != nil {
+		d.ask("Nothing Was Deleted", sentence(err), "Close")
+		return false
+	}
 	size, _ := treeBytes(root)
 	mods, _ := treeBytes(filepath.Join(root, filepath.FromSlash(modsRel))) // treeBytes leaves the mods folder out of a game's size
 	size += mods
@@ -1090,14 +1207,13 @@ func (d setupDeps) removeCopy(root string) bool {
 		_, own := savedPaths(d.base())
 		keep = "Legacy's settings and saves are kept in " + own + ". Delete that folder yourself if you want them gone."
 	}
-	if d.ask("Uninstall The Isle Legacy?",
-		fmt.Sprintf("This deletes:\n  %s\n(%s). Steam's own copy of The Isle isn't touched.\n\n%s", root, humanSize(size), keep),
-		"Delete it", "Keep it") != 0 {
-		return false
+	also := ""
+	if names := otherThings(root); len(names) > 0 {
+		also = "\n\nThat folder has other things in it too, and they're deleted with it: " + someOf(names) + "."
 	}
-	s := d.survey()
-	if err := checkRemovable(s, root, d.self); err != nil {
-		d.ask("Nothing Was Deleted", sentence(err), "Close")
+	if d.ask("Uninstall The Isle Legacy?",
+		fmt.Sprintf("This deletes:\n  %s\n(%s). Steam's own copy of The Isle isn't touched.%s\n\n%s", root, humanSize(size), also, keep),
+		"Delete it", "Keep it") != 0 {
 		return false
 	}
 	// A running Steam writes its own list back as it closes, which would bring the entry back pointing at a deleted program, so Steam
